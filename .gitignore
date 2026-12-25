@@ -1,0 +1,27 @@
+# Python / PC build
+__pycache__/
+*.pyc
+.venv/
+pc/build/
+pc/dist/
+pc/release/
+pc/downloads/
+pc/history.json
+pc/settings.json
+pc/*.spec
+
+# Android build & local SDK config
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+*.apk
+*.exe
+*.jks
+*.keystore
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

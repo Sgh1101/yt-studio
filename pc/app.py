@@ -1,0 +1,1158 @@
+import asyncio
+import json
+import os
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import threading
+import time
+import uuid
+import webbrowser
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+if sys.stdout is None:
+    sys.stdout = open(os.devnull, "w", encoding="utf-8")
+if sys.stderr is None:
+    sys.stderr = open(os.devnull, "w", encoding="utf-8")
+
+from fastapi import FastAPI, HTTPException
+from fastapi.responses import FileResponse, HTMLResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+import yt_dlp
+from yt_dlp.utils import download_range_func
+
+IS_FROZEN = getattr(sys, "frozen", False)
+BASE_DIR = Path(sys.executable).resolve().parent if IS_FROZEN else Path(__file__).resolve().parent
+RESOURCE_DIR = Path(getattr(sys, "_MEIPASS", BASE_DIR))
+STATIC_DIR = RESOURCE_DIR / "static"
+if not STATIC_DIR.exists():
+    STATIC_DIR = BASE_DIR / "static"
+
+DATA_DIR = (
+    Path(os.environ.get("APPDATA", str(Path.home()))) / "YT Studio"
+    if IS_FROZEN
+    else BASE_DIR
+)
+DEFAULT_DOWNLOAD_DIR = (
+    Path.home() / "Downloads" / "YT Studio"
+    if IS_FROZEN
+    else BASE_DIR / "downloads"
+)
+HISTORY_FILE = DATA_DIR / "history.json"
+SETTINGS_FILE = DATA_DIR / "settings.json"
+
+DATA_DIR.mkdir(parents=True, exist_ok=True)
+DEFAULT_DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
+STATIC_DIR.mkdir(parents=True, exist_ok=True)
+
+# Prepend bundled FFmpeg directory to PATH if present
+FFMPEG_DIR: Optional[Path] = None
+for _candidate in (BASE_DIR / "bin", RESOURCE_DIR / "bin"):
+    if (_candidate / "ffmpeg.exe").is_file():
+        FFMPEG_DIR = _candidate
+        os.environ["PATH"] = str(_candidate) + os.pathsep + os.environ.get("PATH", "")
+        break
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    load_history()
+    yield
+
+
+app = FastAPI(title="YT Studio Downloader", lifespan=lifespan)
+app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+tasks_lock = threading.Lock()
+tasks: Dict[str, Dict[str, Any]] = {}
+cancel_flags: Dict[str, bool] = {}
+editor_files: Dict[str, str] = {}
+
+NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+
+class DownloadCancelled(Exception):
+    pass
+
+
+def load_settings() -> Dict[str, Any]:
+    if SETTINGS_FILE.exists():
+        try:
+            data = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
+            if data.get("download_dir"):
+                return data
+        except Exception:
+            pass
+    return {"download_dir": str(DEFAULT_DOWNLOAD_DIR)}
+
+
+def save_settings(data: Dict[str, Any]) -> None:
+    SETTINGS_FILE.write_text(
+        json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+
+
+def load_history() -> None:
+    if not HISTORY_FILE.exists():
+        return
+    try:
+        items = json.loads(HISTORY_FILE.read_text(encoding="utf-8"))
+        with tasks_lock:
+            for item in items:
+                if item.get("status") in ("queued", "downloading", "processing"):
+                    item["status"] = "error"
+                    item["error"] = "이전 실행이 중단되었습니다."
+                tasks[item["id"]] = item
+    except Exception:
+        pass
+
+
+def save_history() -> None:
+    with tasks_lock:
+        ordered = sorted(
+            tasks.values(), key=lambda x: x.get("created_at", 0), reverse=True
+        )[:100]
+    try:
+        HISTORY_FILE.write_text(
+            json.dumps(ordered, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+    except Exception:
+        pass
+
+
+def sanitize_filename(name: str) -> str:
+    cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", name).strip().strip(".")
+    return cleaned[:150] or "youtube_download"
+
+
+def format_time_tag(seconds: float) -> str:
+    total = int(max(0, round(seconds)))
+    h, rem = divmod(total, 3600)
+    m, s = divmod(rem, 60)
+    if h > 0:
+        return f"{h:02d}-{m:02d}-{s:02d}"
+    return f"{m:02d}-{s:02d}"
+
+
+def build_atempo_filter(speed: float) -> str:
+    filters: List[str] = []
+    remaining = speed
+    while remaining > 2.0:
+        filters.append("atempo=2.0")
+        remaining /= 2.0
+    while remaining < 0.5:
+        filters.append("atempo=0.5")
+        remaining /= 0.5
+    filters.append(f"atempo={remaining:.4f}")
+    return ",".join(filters)
+
+
+class InfoRequest(BaseModel):
+    url: str
+
+
+class DownloadRequest(BaseModel):
+    url: str
+    title: Optional[str] = None
+    thumbnail: Optional[str] = None
+    duration: Optional[float] = None
+    mode: str = "audio"  # "audio" | "video"
+    format: str = "mp3"  # mp3, m4a, wav, flac, opus | mp4, mkv, webm
+    quality: str = "320"  # audio bitrate or video height ("best", "1080", etc.)
+    trim_enabled: bool = False
+    start_time: Optional[float] = None
+    end_time: Optional[float] = None
+    embed_thumbnail: bool = True
+    embed_metadata: bool = True
+    subtitle_lang: Optional[str] = None
+    audio_fade: bool = False
+    normalize_audio: bool = False
+    speed: float = 1.0
+    custom_filename: Optional[str] = None
+    output_dir: Optional[str] = None
+
+
+class OpenFolderRequest(BaseModel):
+    path: Optional[str] = None
+    task_id: Optional[str] = None
+
+
+class SettingsRequest(BaseModel):
+    download_dir: str
+
+
+@app.get("/", response_class=HTMLResponse)
+def index() -> HTMLResponse:
+    html_path = STATIC_DIR / "index.html"
+    return HTMLResponse(html_path.read_text(encoding="utf-8"))
+
+
+@app.get("/api/health")
+def health() -> Dict[str, Any]:
+    return {
+        "ok": True,
+        "ffmpeg": shutil.which("ffmpeg") is not None,
+        "yt_dlp": yt_dlp.version.__version__,
+        "download_dir": load_settings()["download_dir"],
+    }
+
+
+@app.get("/api/settings")
+def get_settings() -> Dict[str, Any]:
+    return load_settings()
+
+
+@app.post("/api/settings")
+def update_settings(req: SettingsRequest) -> Dict[str, Any]:
+    target = Path(req.download_dir).expanduser()
+    try:
+        target.mkdir(parents=True, exist_ok=True)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"폴더를 만들 수 없습니다: {exc}")
+    data = {"download_dir": str(target.resolve())}
+    save_settings(data)
+    return data
+
+
+@app.post("/api/pick-folder")
+def pick_folder() -> Dict[str, Any]:
+    current = load_settings()["download_dir"]
+    try:
+        import tkinter as tk
+        from tkinter import filedialog
+
+        root = tk.Tk()
+        root.withdraw()
+        root.attributes("-topmost", True)
+        root.update()
+        chosen = filedialog.askdirectory(
+            initialdir=current if os.path.isdir(current) else str(DEFAULT_DOWNLOAD_DIR),
+            title="다운로드 저장 폴더 선택",
+            parent=root,
+        )
+        root.destroy()
+        if chosen:
+            chosen_norm = os.path.normpath(chosen)
+            Path(chosen_norm).mkdir(parents=True, exist_ok=True)
+            save_settings({"download_dir": chosen_norm})
+            return {"download_dir": chosen_norm, "changed": True}
+        return {"download_dir": current, "changed": False}
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc))
+
+
+@app.post("/api/info")
+def fetch_info(req: InfoRequest) -> Dict[str, Any]:
+    url = req.url.strip()
+    if not url:
+        raise HTTPException(status_code=400, detail="유튜브 URL을 입력해주세요.")
+
+    ydl_opts = {
+        "quiet": True,
+        "no_warnings": True,
+        "skip_download": True,
+        "extract_flat": "in_playlist",
+    }
+
+    try:
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            info = ydl.extract_info(url, download=False)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"영상 정보를 불러올 수 없습니다: {exc}")
+
+    if not info:
+        raise HTTPException(status_code=404, detail="영상 정보를 찾을 수 없습니다.")
+
+    if info.get("_type") == "playlist" and info.get("entries"):
+        entries = []
+        for idx, entry in enumerate(info.get("entries") or []):
+            if not entry:
+                continue
+            vid = entry.get("id")
+            entry_url = entry.get("url") or (
+                f"https://www.youtube.com/watch?v={vid}" if vid else ""
+            )
+            if entry_url and not entry_url.startswith("http"):
+                entry_url = f"https://www.youtube.com/watch?v={entry_url}"
+            thumbs = entry.get("thumbnails") or []
+            thumb = entry.get("thumbnail") or (thumbs[-1]["url"] if thumbs else "")
+            entries.append(
+                {
+                    "index": idx + 1,
+                    "id": vid,
+                    "title": entry.get("title") or f"영상 {idx + 1}",
+                    "duration": entry.get("duration") or 0,
+                    "uploader": entry.get("uploader") or entry.get("channel") or "",
+                    "thumbnail": thumb,
+                    "url": entry_url,
+                }
+            )
+        return {
+            "is_playlist": True,
+            "id": info.get("id"),
+            "title": info.get("title") or "재생목록",
+            "uploader": info.get("uploader") or info.get("channel") or "",
+            "count": len(entries),
+            "entries": entries,
+        }
+
+    formats = info.get("formats") or []
+    heights = sorted(
+        {
+            int(f["height"])
+            for f in formats
+            if f.get("vcodec") not in (None, "none") and f.get("height")
+        },
+        reverse=True,
+    )
+    if not heights:
+        heights = [1080, 720, 480, 360]
+
+    sub_langs: List[Dict[str, str]] = []
+    seen_langs = set()
+    for lang_code in (info.get("subtitles") or {}).keys():
+        if lang_code not in seen_langs:
+            seen_langs.add(lang_code)
+            sub_langs.append({"code": lang_code, "label": f"{lang_code} (직접 자막)"})
+    for lang_code in ("ko", "en", "ja"):
+        if lang_code in (info.get("automatic_captions") or {}) and lang_code not in seen_langs:
+            seen_langs.add(lang_code)
+            sub_langs.append({"code": lang_code, "label": f"{lang_code} (자동 생성)"})
+
+    chapters = []
+    for ch in info.get("chapters") or []:
+        chapters.append(
+            {
+                "title": ch.get("title") or "구간",
+                "start_time": float(ch.get("start_time") or 0),
+                "end_time": float(ch.get("end_time") or 0),
+            }
+        )
+
+    return {
+        "is_playlist": False,
+        "id": info.get("id"),
+        "title": info.get("title") or "제목 없음",
+        "uploader": info.get("uploader") or info.get("channel") or "",
+        "duration": float(info.get("duration") or 0),
+        "thumbnail": info.get("thumbnail") or "",
+        "view_count": info.get("view_count"),
+        "upload_date": info.get("upload_date"),
+        "webpage_url": info.get("webpage_url") or url,
+        "video_qualities": heights,
+        "subtitles": sub_langs,
+        "chapters": chapters,
+    }
+
+
+def apply_ffmpeg_effects(
+    input_path: Path,
+    mode: str,
+    fmt: str,
+    quality: str,
+    audio_fade: bool,
+    normalize_audio: bool,
+    speed: float,
+    clip_duration: Optional[float],
+) -> Path:
+    needs_speed = abs(speed - 1.0) > 0.01
+    if not (audio_fade or normalize_audio or needs_speed):
+        return input_path
+
+    temp_out = input_path.with_name(f"{input_path.stem}_fx{input_path.suffix}")
+    af_parts: List[str] = []
+    vf_parts: List[str] = []
+
+    if needs_speed:
+        af_parts.append(build_atempo_filter(speed))
+        if mode == "video":
+            vf_parts.append(f"setpts={1.0 / speed:.5f}*PTS")
+
+    if normalize_audio:
+        af_parts.append("loudnorm=I=-14:TP=-1.5:LRA=11")
+
+    if audio_fade:
+        fade_len = 1.2
+        af_parts.append(f"afade=t=in:st=0:d={fade_len}")
+        if clip_duration and clip_duration > fade_len * 2.2:
+            adj_dur = clip_duration / speed if needs_speed else clip_duration
+            fade_start = max(0.0, adj_dur - fade_len)
+            af_parts.append(f"afade=t=out:st={fade_start:.2f}:d={fade_len}")
+
+    cmd = ["ffmpeg", "-y", "-i", str(input_path)]
+    if vf_parts:
+        cmd += ["-vf", ",".join(vf_parts)]
+    if af_parts:
+        cmd += ["-af", ",".join(af_parts)]
+
+    if mode == "audio":
+        if fmt == "mp3":
+            cmd += ["-c:a", "libmp3lame", "-b:a", f"{quality}k"]
+        elif fmt == "m4a":
+            cmd += ["-c:a", "aac", "-b:a", f"{quality}k"]
+        elif fmt == "opus":
+            cmd += ["-c:a", "libopus", "-b:a", f"{quality}k"]
+        elif fmt == "flac":
+            cmd += ["-c:a", "flac"]
+        elif fmt == "wav":
+            cmd += ["-c:a", "pcm_s16le"]
+    else:
+        if vf_parts:
+            cmd += ["-c:v", "libx264", "-preset", "fast", "-crf", "20"]
+        else:
+            cmd += ["-c:v", "copy"]
+        cmd += ["-c:a", "aac", "-b:a", "192k"]
+
+    cmd.append(str(temp_out))
+    proc = subprocess.run(cmd, capture_output=True, text=True, creationflags=NO_WINDOW)
+    if proc.returncode != 0 or not temp_out.exists():
+        if temp_out.exists():
+            temp_out.unlink(missing_ok=True)
+        raise RuntimeError(f"FFmpeg 후처리 실패: {proc.stderr[-300:]}")
+
+    shutil.move(str(temp_out), str(input_path))
+    return input_path
+
+
+def run_download_job(task_id: str, req: DownloadRequest) -> None:
+    def update_task(**kwargs: Any) -> None:
+        with tasks_lock:
+            if task_id in tasks:
+                tasks[task_id].update(kwargs)
+
+    out_dir = Path(req.output_dir or load_settings()["download_dir"]).expanduser()
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    trim_active = (
+        req.trim_enabled
+        and req.start_time is not None
+        and req.end_time is not None
+        and req.end_time > req.start_time
+    )
+    clip_duration = (
+        (req.end_time - req.start_time) if trim_active else req.duration
+    )
+
+    if req.custom_filename and req.custom_filename.strip():
+        base_name = sanitize_filename(req.custom_filename.strip())
+    elif req.title:
+        base_name = sanitize_filename(req.title)
+    else:
+        base_name = "%(title).120s"
+
+    if trim_active and req.start_time is not None and req.end_time is not None:
+        tag = f" [{format_time_tag(req.start_time)}~{format_time_tag(req.end_time)}]"
+        if not base_name.endswith(tag):
+            base_name = f"{base_name}{tag}"
+
+    # Ensure unique filename if custom/known base_name already exists
+    if "%(" not in base_name:
+        candidate = out_dir / f"{base_name}.{req.format}"
+        counter = 1
+        while candidate.exists():
+            candidate = out_dir / f"{base_name} ({counter}).{req.format}"
+            counter += 1
+        outtmpl = str(candidate.with_suffix(".%(ext)s"))
+    else:
+        outtmpl = str(out_dir / f"{base_name}.%(ext)s")
+
+    final_filepath: List[str] = []
+
+    def progress_hook(d: Dict[str, Any]) -> None:
+        if cancel_flags.get(task_id):
+            raise DownloadCancelled("사용자가 다운로드를 취소했습니다.")
+        status = d.get("status")
+        if status == "downloading":
+            total = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
+            downloaded = d.get("downloaded_bytes") or 0
+            pct = (downloaded / total * 100.0) if total else 0.0
+            update_task(
+                status="downloading",
+                percent=round(min(pct, 99.5), 1),
+                download_speed=d.get("speed") or 0,
+                eta=d.get("eta"),
+                downloaded_bytes=downloaded,
+                total_bytes=total,
+                stage_label="구간 다운로드 중..." if trim_active else "다운로드 중...",
+            )
+        elif status == "finished":
+            if d.get("filename"):
+                final_filepath.append(d["filename"])
+            update_task(
+                status="processing",
+                percent=99.0,
+                stage_label="변환 및 병합 중...",
+            )
+
+    def postprocessor_hook(d: Dict[str, Any]) -> None:
+        if cancel_flags.get(task_id):
+            raise DownloadCancelled("사용자가 다운로드를 취소했습니다.")
+        if d.get("status") == "finished":
+            fp = d.get("info_dict", {}).get("filepath")
+            if fp:
+                final_filepath.append(fp)
+
+    postprocessors: List[Dict[str, Any]] = []
+    ydl_opts: Dict[str, Any] = {
+        "outtmpl": outtmpl,
+        "noplaylist": True,
+        "quiet": True,
+        "no_warnings": True,
+        "progress_hooks": [progress_hook],
+        "postprocessor_hooks": [postprocessor_hook],
+        "concurrent_fragment_downloads": 4,
+    }
+    if FFMPEG_DIR:
+        ydl_opts["ffmpeg_location"] = str(FFMPEG_DIR)
+
+    if req.mode == "audio":
+        ydl_opts["format"] = "bestaudio/best"
+        postprocessors.append(
+            {
+                "key": "FFmpegExtractAudio",
+                "preferredcodec": req.format,
+                "preferredquality": req.quality,
+            }
+        )
+        if req.embed_metadata:
+            postprocessors.append({"key": "FFmpegMetadata", "add_metadata": True})
+        if req.embed_thumbnail and req.format in ("mp3", "m4a", "opus", "flac"):
+            ydl_opts["writethumbnail"] = True
+            postprocessors.append({"key": "EmbedThumbnail"})
+    else:
+        if req.quality == "best":
+            ydl_opts["format"] = "bestvideo+bestaudio/best"
+        else:
+            h = req.quality
+            ydl_opts["format"] = (
+                f"bestvideo[height<={h}]+bestaudio/best[height<={h}]/best"
+            )
+        ydl_opts["merge_output_format"] = req.format
+        if req.embed_metadata:
+            postprocessors.append({"key": "FFmpegMetadata", "add_metadata": True})
+        if req.subtitle_lang and req.subtitle_lang != "none":
+            ydl_opts["writesubtitles"] = True
+            ydl_opts["writeautomaticsub"] = True
+            ydl_opts["subtitleslangs"] = [req.subtitle_lang]
+            postprocessors.append({"key": "FFmpegEmbedSubtitle"})
+
+    if postprocessors:
+        ydl_opts["postprocessors"] = postprocessors
+
+    if trim_active and req.start_time is not None and req.end_time is not None:
+        ydl_opts["download_ranges"] = download_range_func(
+            None, [(float(req.start_time), float(req.end_time))]
+        )
+        ydl_opts["force_keyframes_at_cuts"] = True
+
+    try:
+        update_task(status="downloading", percent=0.0, stage_label="준비 중...")
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            info = ydl.extract_info(req.url, download=True)
+            if not req.title and info and info.get("title"):
+                update_task(title=info.get("title"))
+
+        # Resolve final output file
+        resolved: Optional[Path] = None
+        for fp in reversed(final_filepath):
+            p = Path(fp)
+            if p.exists():
+                resolved = p
+                break
+            alt = p.with_suffix(f".{req.format}")
+            if alt.exists():
+                resolved = alt
+                break
+
+        if not resolved and "%(" not in base_name:
+            guess = Path(outtmpl.replace(".%(ext)s", f".{req.format}"))
+            if guess.exists():
+                resolved = guess
+
+        if resolved and resolved.exists():
+            if req.audio_fade or req.normalize_audio or abs(req.speed - 1.0) > 0.01:
+                update_task(
+                    status="processing",
+                    percent=99.5,
+                    stage_label="오디오/배속 효과 적용 중...",
+                )
+                resolved = apply_ffmpeg_effects(
+                    input_path=resolved,
+                    mode=req.mode,
+                    fmt=req.format,
+                    quality=req.quality,
+                    audio_fade=req.audio_fade,
+                    normalize_audio=req.normalize_audio,
+                    speed=req.speed,
+                    clip_duration=clip_duration,
+                )
+
+            size = resolved.stat().st_size
+            update_task(
+                status="completed",
+                percent=100.0,
+                stage_label="완료",
+                file_path=str(resolved),
+                filename=resolved.name,
+                file_size=size,
+                download_speed=0,
+                eta=0,
+            )
+        else:
+            update_task(
+                status="completed",
+                percent=100.0,
+                stage_label="완료 (폴더 확인)",
+                file_path=str(out_dir),
+                filename=out_dir.name,
+                download_speed=0,
+                eta=0,
+            )
+    except DownloadCancelled as exc:
+        update_task(status="cancelled", stage_label="취소됨", error=str(exc))
+    except Exception as exc:
+        update_task(status="error", stage_label="오류 발생", error=str(exc))
+    finally:
+        cancel_flags.pop(task_id, None)
+        save_history()
+
+
+@app.post("/api/download")
+def start_download(req: DownloadRequest) -> Dict[str, Any]:
+    task_id = uuid.uuid4().hex[:10]
+    trim_label = None
+    if (
+        req.trim_enabled
+        and req.start_time is not None
+        and req.end_time is not None
+        and req.end_time > req.start_time
+    ):
+        trim_label = f"{format_time_tag(req.start_time).replace('-', ':')} ~ {format_time_tag(req.end_time).replace('-', ':')}"
+
+    task = {
+        "id": task_id,
+        "url": req.url,
+        "title": req.title or req.custom_filename or req.url,
+        "thumbnail": req.thumbnail or "",
+        "mode": req.mode,
+        "format": req.format,
+        "quality": req.quality,
+        "trim_label": trim_label,
+        "speed": req.speed,
+        "audio_fade": req.audio_fade,
+        "normalize_audio": req.normalize_audio,
+        "status": "queued",
+        "percent": 0.0,
+        "download_speed": 0,
+        "eta": None,
+        "stage_label": "대기 중...",
+        "file_path": None,
+        "filename": None,
+        "file_size": 0,
+        "error": None,
+        "created_at": time.time(),
+    }
+    with tasks_lock:
+        tasks[task_id] = task
+
+    worker = threading.Thread(target=run_download_job, args=(task_id, req), daemon=True)
+    worker.start()
+    return task
+
+
+@app.get("/api/tasks")
+def list_tasks() -> List[Dict[str, Any]]:
+    with tasks_lock:
+        return sorted(
+            tasks.values(), key=lambda x: x.get("created_at", 0), reverse=True
+        )
+
+
+@app.post("/api/tasks/{task_id}/cancel")
+def cancel_task(task_id: str) -> Dict[str, Any]:
+    with tasks_lock:
+        if task_id not in tasks:
+            raise HTTPException(status_code=404, detail="작업을 찾을 수 없습니다.")
+    cancel_flags[task_id] = True
+    return {"ok": True}
+
+
+@app.delete("/api/tasks/{task_id}")
+def delete_task(task_id: str, delete_file: bool = False) -> Dict[str, Any]:
+    with tasks_lock:
+        task = tasks.pop(task_id, None)
+    if not task:
+        raise HTTPException(status_code=404, detail="작업을 찾을 수 없습니다.")
+    if delete_file and task.get("file_path"):
+        p = Path(task["file_path"])
+        if p.is_file():
+            p.unlink(missing_ok=True)
+    save_history()
+    return {"ok": True}
+
+
+@app.get("/api/files/{task_id}")
+def serve_file(task_id: str) -> FileResponse:
+    with tasks_lock:
+        task = tasks.get(task_id)
+    if not task or not task.get("file_path"):
+        raise HTTPException(status_code=404, detail="파일을 찾을 수 없습니다.")
+    p = Path(task["file_path"])
+    if not p.is_file():
+        raise HTTPException(status_code=404, detail="파일이 디스크에 존재하지 않습니다.")
+    return FileResponse(str(p), filename=p.name)
+
+
+@app.post("/api/open-folder")
+def open_folder(req: OpenFolderRequest) -> Dict[str, Any]:
+    target = req.path
+    if not target and req.task_id:
+        with tasks_lock:
+            task = tasks.get(req.task_id)
+            if task:
+                target = task.get("file_path")
+    if not target:
+        target = load_settings()["download_dir"]
+
+    p = Path(target)
+    if p.is_file():
+        norm = os.path.normpath(str(p.resolve()))
+        subprocess.Popen(f'explorer.exe /select,"{norm}"')
+        return {"ok": True, "opened": norm}
+    elif p.is_dir():
+        norm = os.path.normpath(str(p.resolve()))
+        os.startfile(norm)
+        return {"ok": True, "opened": norm}
+    else:
+        fallback = Path(load_settings()["download_dir"])
+        fallback.mkdir(parents=True, exist_ok=True)
+        norm = os.path.normpath(str(fallback.resolve()))
+        os.startfile(norm)
+        return {"ok": True, "opened": norm}
+
+
+class EditRequest(BaseModel):
+    file_id: str
+    output_mode: str = "video"  # "video" | "audio" | "gif"
+    format: str = "mp4"
+    quality: str = "original"
+    trim_enabled: bool = False
+    start_time: Optional[float] = None
+    end_time: Optional[float] = None
+    speed: float = 1.0
+    volume: float = 1.0
+    mute: bool = False
+    audio_fade: bool = False
+    normalize_audio: bool = False
+    bass_boost: bool = False
+    aspect_crop: str = "original"  # original | 16:9 | 9:16 | 1:1 | 4:3
+    rotate: int = 0  # 0 | 90 | 180 | 270
+    flip_h: bool = False
+    custom_filename: Optional[str] = None
+
+
+def probe_media_file(path: Path) -> Dict[str, Any]:
+    cmd = [
+        "ffprobe",
+        "-v",
+        "quiet",
+        "-print_format",
+        "json",
+        "-show_format",
+        "-show_streams",
+        str(path),
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True, creationflags=NO_WINDOW)
+    if proc.returncode != 0:
+        raise RuntimeError("미디어 파일 정보를 읽을 수 없습니다.")
+    data = json.loads(proc.stdout or "{}")
+    streams = data.get("streams") or []
+    fmt_info = data.get("format") or {}
+
+    video_stream = next(
+        (
+            s
+            for s in streams
+            if s.get("codec_type") == "video"
+            and not (s.get("disposition") or {}).get("attached_pic")
+        ),
+        None,
+    )
+    audio_stream = next((s for s in streams if s.get("codec_type") == "audio"), None)
+    duration = float(fmt_info.get("duration") or 0)
+    if duration <= 0 and video_stream and video_stream.get("duration"):
+        duration = float(video_stream["duration"])
+    if duration <= 0 and audio_stream and audio_stream.get("duration"):
+        duration = float(audio_stream["duration"])
+
+    media_type = "video" if video_stream else "audio"
+    return {
+        "filename": path.name,
+        "path": str(path),
+        "media_type": media_type,
+        "has_video": video_stream is not None,
+        "has_audio": audio_stream is not None,
+        "duration": round(duration, 2),
+        "width": int(video_stream.get("width") or 0) if video_stream else 0,
+        "height": int(video_stream.get("height") or 0) if video_stream else 0,
+        "size": path.stat().st_size,
+    }
+
+
+def register_editor_file(path: Path) -> Dict[str, Any]:
+    info = probe_media_file(path)
+    file_id = uuid.uuid4().hex[:10]
+    editor_files[file_id] = str(path.resolve())
+    info["file_id"] = file_id
+    info["preview_url"] = f"/api/editor/media/{file_id}"
+    return info
+
+
+@app.post("/api/editor/pick-file")
+def editor_pick_file() -> Dict[str, Any]:
+    try:
+        import tkinter as tk
+        from tkinter import filedialog
+
+        root = tk.Tk()
+        root.withdraw()
+        root.attributes("-topmost", True)
+        root.update()
+        chosen = filedialog.askopenfilename(
+            initialdir=load_settings()["download_dir"],
+            title="편집할 영상 또는 음원 파일을 선택하세요",
+            filetypes=[
+                (
+                    "영상/음원 파일",
+                    "*.mp4 *.mkv *.webm *.mov *.avi *.mp3 *.m4a *.wav *.flac *.ogg *.opus",
+                ),
+                ("모든 파일", "*.*"),
+            ],
+            parent=root,
+        )
+        root.destroy()
+        if not chosen:
+            return {"cancelled": True}
+        return register_editor_file(Path(chosen))
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc))
+
+
+@app.post("/api/editor/from-task/{task_id}")
+def editor_from_task(task_id: str) -> Dict[str, Any]:
+    with tasks_lock:
+        task = tasks.get(task_id)
+    if not task or not task.get("file_path"):
+        raise HTTPException(status_code=404, detail="파일을 찾을 수 없습니다.")
+    p = Path(task["file_path"])
+    if not p.is_file():
+        raise HTTPException(status_code=404, detail="디스크에 파일이 없습니다.")
+    try:
+        return register_editor_file(p)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.get("/api/editor/media/{file_id}")
+def editor_serve_media(file_id: str) -> FileResponse:
+    fp = editor_files.get(file_id)
+    if not fp or not Path(fp).is_file():
+        raise HTTPException(status_code=404, detail="편집 파일을 찾을 수 없습니다.")
+    p = Path(fp)
+    return FileResponse(str(p), filename=p.name)
+
+
+def run_edit_job(task_id: str, input_path: Path, media_info: Dict[str, Any], req: EditRequest) -> None:
+    def update_task(**kwargs: Any) -> None:
+        with tasks_lock:
+            if task_id in tasks:
+                tasks[task_id].update(kwargs)
+
+    out_dir = Path(load_settings()["download_dir"]).expanduser()
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    trim_active = (
+        req.trim_enabled
+        and req.start_time is not None
+        and req.end_time is not None
+        and req.end_time > req.start_time
+    )
+    src_dur = float(media_info.get("duration") or 0)
+    clip_dur = (req.end_time - req.start_time) if trim_active else src_dur
+    speed = max(0.5, min(2.0, float(req.speed or 1.0)))
+    needs_speed = abs(speed - 1.0) > 0.01
+    expected_out_dur = max(0.5, (clip_dur / speed) if clip_dur > 0 else 1.0)
+
+    ext = "gif" if req.output_mode == "gif" else req.format.lower()
+    if req.custom_filename and req.custom_filename.strip():
+        base_name = sanitize_filename(req.custom_filename.strip())
+    else:
+        base_name = sanitize_filename(f"{input_path.stem}_편집")
+
+    out_path = out_dir / f"{base_name}.{ext}"
+    counter = 1
+    while out_path.exists():
+        out_path = out_dir / f"{base_name} ({counter}).{ext}"
+        counter += 1
+
+    cmd = ["ffmpeg", "-y"]
+    if trim_active and req.start_time is not None:
+        cmd += ["-ss", f"{req.start_time:.3f}"]
+    cmd += ["-i", str(input_path)]
+    if trim_active and req.start_time is not None and req.end_time is not None:
+        cmd += ["-t", f"{max(0.1, req.end_time - req.start_time):.3f}"]
+
+    vf_parts: List[str] = []
+    af_parts: List[str] = []
+
+    if req.output_mode in ("video", "gif") and media_info.get("has_video"):
+        if req.rotate == 90:
+            vf_parts.append("transpose=1")
+        elif req.rotate == 180:
+            vf_parts.append("transpose=1,transpose=1")
+        elif req.rotate == 270:
+            vf_parts.append("transpose=2")
+
+        if req.flip_h:
+            vf_parts.append("hflip")
+
+        crop_map = {
+            "16:9": "crop='min(iw,ih*16/9)':'min(ih,iw*9/16)'",
+            "9:16": "crop='min(iw,ih*9/16)':'min(ih,iw*16/9)'",
+            "1:1": "crop='min(iw,ih)':'min(iw,ih)'",
+            "4:3": "crop='min(iw,ih*4/3)':'min(ih,iw*3/4)'",
+        }
+        if req.aspect_crop in crop_map:
+            vf_parts.append(crop_map[req.aspect_crop])
+
+        if req.output_mode == "gif":
+            vf_parts.append("fps=15,scale=480:-1:flags=lanczos")
+        elif req.quality in ("1080", "720", "480"):
+            vf_parts.append(f"scale=-2:'min({req.quality},ih)'")
+
+        if needs_speed:
+            vf_parts.append(f"setpts={1.0 / speed:.5f}*PTS")
+
+        # Ensure even dimensions for H.264/VP9
+        if req.output_mode == "video" and vf_parts:
+            vf_parts.append("scale=trunc(iw/2)*2:trunc(ih/2)*2")
+
+    use_audio = (
+        req.output_mode != "gif"
+        and not req.mute
+        and media_info.get("has_audio")
+    )
+    if use_audio:
+        if needs_speed:
+            af_parts.append(build_atempo_filter(speed))
+        if abs(req.volume - 1.0) > 0.01:
+            af_parts.append(f"volume={max(0.0, min(3.0, req.volume)):.2f}")
+        if req.bass_boost:
+            af_parts.append("equalizer=f=80:width_type=h:width=100:g=6")
+        if req.normalize_audio:
+            af_parts.append("loudnorm=I=-14:TP=-1.5:LRA=11")
+        if req.audio_fade:
+            fade_len = 1.2
+            af_parts.append(f"afade=t=in:st=0:d={fade_len}")
+            if expected_out_dur > fade_len * 2.2:
+                af_parts.append(
+                    f"afade=t=out:st={max(0.0, expected_out_dur - fade_len):.2f}:d={fade_len}"
+                )
+
+    if req.output_mode == "audio":
+        cmd += ["-vn"]
+        if af_parts:
+            cmd += ["-af", ",".join(af_parts)]
+        bitrate = req.quality if req.quality in ("320", "256", "192", "128") else "320"
+        if ext == "mp3":
+            cmd += ["-c:a", "libmp3lame", "-b:a", f"{bitrate}k"]
+        elif ext == "m4a":
+            cmd += ["-c:a", "aac", "-b:a", f"{bitrate}k"]
+        elif ext == "opus":
+            cmd += ["-c:a", "libopus", "-b:a", f"{bitrate}k"]
+        elif ext == "flac":
+            cmd += ["-c:a", "flac"]
+        elif ext == "wav":
+            cmd += ["-c:a", "pcm_s16le"]
+    elif req.output_mode == "gif":
+        cmd += ["-an", "-vf", ",".join(vf_parts)]
+    else:
+        if vf_parts:
+            cmd += ["-vf", ",".join(vf_parts)]
+        if ext == "webm":
+            cmd += ["-c:v", "libvpx-vp9", "-crf", "30", "-b:v", "0"]
+        else:
+            cmd += ["-c:v", "libx264", "-preset", "fast", "-crf", "20"]
+        if not use_audio:
+            cmd += ["-an"]
+        else:
+            if af_parts:
+                cmd += ["-af", ",".join(af_parts)]
+            cmd += ["-c:a", "libopus" if ext == "webm" else "aac", "-b:a", "192k"]
+
+    cmd += ["-progress", "pipe:1", "-nostats", str(out_path)]
+
+    try:
+        update_task(status="processing", percent=1.0, stage_label="편집 변환 중...")
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            creationflags=NO_WINDOW,
+        )
+        assert proc.stdout is not None
+        tail_lines: List[str] = []
+        for line in proc.stdout:
+            if cancel_flags.get(task_id):
+                proc.terminate()
+                raise DownloadCancelled("편집 작업을 취소했습니다.")
+            stripped = line.strip()
+            if stripped.startswith("out_time_us="):
+                try:
+                    us = int(stripped.split("=", 1)[1].strip())
+                    pct = min(99.0, (us / 1_000_000.0) / expected_out_dur * 100.0)
+                    update_task(percent=round(max(0.0, pct), 1), stage_label="편집 변환 중...")
+                except ValueError:
+                    pass
+            elif stripped and "=" not in stripped[:20]:
+                tail_lines.append(stripped)
+                if len(tail_lines) > 15:
+                    tail_lines.pop(0)
+        proc.wait()
+        if proc.returncode != 0 or not out_path.exists():
+            out_path.unlink(missing_ok=True)
+            raise RuntimeError(f"편집 변환 실패: {' | '.join(tail_lines[-5:])}")
+
+        update_task(
+            status="completed",
+            percent=100.0,
+            stage_label="편집 완료",
+            file_path=str(out_path),
+            filename=out_path.name,
+            file_size=out_path.stat().st_size,
+        )
+    except DownloadCancelled as exc:
+        out_path.unlink(missing_ok=True)
+        update_task(status="cancelled", stage_label="취소됨", error=str(exc))
+    except Exception as exc:
+        update_task(status="error", stage_label="오류 발생", error=str(exc))
+    finally:
+        cancel_flags.pop(task_id, None)
+        save_history()
+
+
+@app.post("/api/editor/process")
+def editor_process(req: EditRequest) -> Dict[str, Any]:
+    fp = editor_files.get(req.file_id)
+    if not fp or not Path(fp).is_file():
+        raise HTTPException(status_code=404, detail="편집할 파일을 먼저 불러와 주세요.")
+    input_path = Path(fp)
+    media_info = probe_media_file(input_path)
+
+    task_id = uuid.uuid4().hex[:10]
+    trim_label = None
+    if (
+        req.trim_enabled
+        and req.start_time is not None
+        and req.end_time is not None
+        and req.end_time > req.start_time
+    ):
+        trim_label = f"{format_time_tag(req.start_time).replace('-', ':')} ~ {format_time_tag(req.end_time).replace('-', ':')}"
+
+    task = {
+        "id": task_id,
+        "url": "",
+        "title": f"[편집] {req.custom_filename or input_path.stem}",
+        "thumbnail": "",
+        "mode": "audio" if req.output_mode == "audio" else "video",
+        "format": "gif" if req.output_mode == "gif" else req.format,
+        "quality": req.quality,
+        "trim_label": trim_label,
+        "speed": req.speed,
+        "status": "queued",
+        "percent": 0.0,
+        "download_speed": 0,
+        "eta": None,
+        "stage_label": "편집 준비 중...",
+        "file_path": None,
+        "filename": None,
+        "file_size": 0,
+        "error": None,
+        "created_at": time.time(),
+    }
+    with tasks_lock:
+        tasks[task_id] = task
+
+    worker = threading.Thread(
+        target=run_edit_job, args=(task_id, input_path, media_info, req), daemon=True
+    )
+    worker.start()
+    return task
+
+
+def find_free_port(start_port: int = 8785, max_tries: int = 20) -> int:
+    for port in range(start_port, start_port + max_tries):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            try:
+                s.bind(("127.0.0.1", port))
+                return port
+            except OSError:
+                continue
+    return start_port
+
+
+def wait_for_server(port: int, timeout: float = 8.0) -> None:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=0.2):
+                return
+        except OSError:
+            time.sleep(0.08)
+
+
+if __name__ == "__main__":
+    import uvicorn
+
+    port = find_free_port(8785)
+    url = f"http://127.0.0.1:{port}"
+    use_desktop = IS_FROZEN or "--desktop" in sys.argv
+
+    if use_desktop:
+        config = uvicorn.Config(
+            app, host="127.0.0.1", port=port, log_config=None, access_log=False
+        )
+        server = uvicorn.Server(config)
+        srv_thread = threading.Thread(target=server.run, daemon=True)
+        srv_thread.start()
+        wait_for_server(port)
+
+        try:
+            import webview
+
+            webview.create_window(
+                "YT Studio",
+                url,
+                width=1180,
+                height=840,
+                min_size=(860, 620),
+                background_color="#f2f4f6",
+            )
+            webview.start()
+            server.should_exit = True
+            os._exit(0)
+        except Exception:
+            webbrowser.open(url)
+            srv_thread.join()
+    else:
+        if "--open" in sys.argv:
+            threading.Timer(1.2, lambda: webbrowser.open(url)).start()
+        uvicorn.run(app, host="127.0.0.1", port=port, log_level="warning")

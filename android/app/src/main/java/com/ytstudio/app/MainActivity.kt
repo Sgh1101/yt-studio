@@ -7,6 +7,7 @@ import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.viewModels
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -17,9 +18,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import coil.compose.AsyncImage
 
 class MainActivity : ComponentActivity() {
 
@@ -179,19 +183,26 @@ private fun MainScaffold(
                     modifier = Modifier
                         .fillMaxWidth()
                         .navigationBarsPadding()
-                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                        .padding(horizontal = 8.dp, vertical = 8.dp),
                     horizontalArrangement = Arrangement.SpaceEvenly,
                 ) {
                     BottomTabItem(
+                        emoji = "🔍",
+                        label = "유튜브 탐색",
+                        selected = ui.tab == MainTab.BROWSE,
+                        onClick = { vm.setTab(MainTab.BROWSE) },
+                        modifier = Modifier.weight(1f),
+                    )
+                    BottomTabItem(
                         emoji = "⬇️",
-                        label = "유튜브 받기",
+                        label = "링크 받기",
                         selected = ui.tab == MainTab.DOWNLOAD,
                         onClick = { vm.setTab(MainTab.DOWNLOAD) },
                         modifier = Modifier.weight(1f),
                     )
                     BottomTabItem(
                         emoji = "✂️",
-                        label = "영상·음원 편집",
+                        label = "편집",
                         selected = ui.tab == MainTab.EDITOR,
                         onClick = { vm.setTab(MainTab.EDITOR) },
                         modifier = Modifier.weight(1f),
@@ -201,7 +212,7 @@ private fun MainScaffold(
                     }
                     BottomTabItem(
                         emoji = "📁",
-                        label = if (activeCount > 0) "보관함 ($activeCount)" else "보관함",
+                        label = if (activeCount > 0) "보관함($activeCount)" else "보관함",
                         selected = ui.tab == MainTab.LIBRARY,
                         onClick = { vm.setTab(MainTab.LIBRARY) },
                         modifier = Modifier.weight(1f),
@@ -216,9 +227,187 @@ private fun MainScaffold(
                 .padding(innerPadding)
         ) {
             when (ui.tab) {
+                MainTab.BROWSE -> BrowseScreen(ui = ui, engineStatus = engineStatus, vm = vm)
                 MainTab.DOWNLOAD -> DownloadScreen(ui = ui, engineStatus = engineStatus, vm = vm)
                 MainTab.EDITOR -> EditorScreen(ui = ui, vm = vm)
                 MainTab.LIBRARY -> LibraryScreen(ui = ui, vm = vm)
+            }
+
+            // Bottom-Right Floating Quick Download Button (when a video is active)
+            val quickTarget = when (ui.tab) {
+                MainTab.BROWSE -> ui.activeBrowseVideo
+                MainTab.DOWNLOAD -> ui.videoInfo?.let {
+                    SearchResultUi(it.id, it.title, it.uploader, it.durationSec, it.thumbnailUrl, it.url)
+                }
+                else -> null
+            }
+            var fabExpanded by remember { mutableStateOf(false) }
+
+            if (quickTarget != null) {
+                Column(
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(end = 16.dp, bottom = 16.dp),
+                    horizontalAlignment = Alignment.End,
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    if (fabExpanded) {
+                        Surface(
+                            shape = RoundedCornerShape(18.dp),
+                            color = tds.card,
+                            shadowElevation = 10.dp,
+                            border = BorderStroke(1.dp, tds.border),
+                            modifier = Modifier.width(216.dp),
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(10.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Text(
+                                    quickTarget.title,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = tds.textMuted,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp),
+                                )
+                                TdsWeakButton(
+                                    "🎵 MP3 (320k) 바로 받기",
+                                    onClick = {
+                                        fabExpanded = false
+                                        vm.quickDownloadUrl(quickTarget.url, quickTarget.title, quickTarget.thumbnailUrl, quickTarget.durationSec, MediaMode.AUDIO)
+                                    },
+                                    blueTint = true,
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                                TdsWeakButton(
+                                    "🎬 MP4 (1080p) 바로 받기",
+                                    onClick = {
+                                        fabExpanded = false
+                                        vm.quickDownloadUrl(quickTarget.url, quickTarget.title, quickTarget.thumbnailUrl, quickTarget.durationSec, MediaMode.VIDEO)
+                                    },
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                                TdsWeakButton(
+                                    "✂️ 구간 잘라서 받기",
+                                    onClick = {
+                                        fabExpanded = false
+                                        vm.openUrlForTrim(quickTarget.url)
+                                    },
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                            }
+                        }
+                    }
+
+                    ExtendedFloatingActionButton(
+                        onClick = { fabExpanded = !fabExpanded },
+                        containerColor = tds.blue500,
+                        contentColor = Color.White,
+                        shape = RoundedCornerShape(999.dp),
+                    ) {
+                        Text(if (fabExpanded) "✕ 닫기" else "⬇ 바로 받기", fontSize = 14.sp, fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+
+            // Compact Bottom-Right Clipboard Auto-Detect Popup ("다운로드할까요?")
+            val clipUrl = ui.clipboardSuggestion
+            if (clipUrl != null) {
+                Surface(
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(
+                            end = 14.dp,
+                            bottom = if (quickTarget != null) 80.dp else 14.dp,
+                        )
+                        .widthIn(max = 310.dp),
+                    shape = RoundedCornerShape(18.dp),
+                    color = tds.card,
+                    shadowElevation = 12.dp,
+                    border = BorderStroke(1.5.dp, tds.blue500),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Text(
+                                "🔗 복사한 유튜브를 받을까요?",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = tds.blue500,
+                            )
+                            Text(
+                                "✕",
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = tds.textMuted,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .clickable { vm.dismissClipboardSuggestion() }
+                                    .padding(horizontal = 6.dp, vertical = 2.dp),
+                            )
+                        }
+
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            if (!ui.clipboardThumb.isNullOrBlank()) {
+                                AsyncImage(
+                                    model = ui.clipboardThumb,
+                                    contentDescription = null,
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier
+                                        .size(width = 52.dp, height = 34.dp)
+                                        .clip(RoundedCornerShape(7.dp)),
+                                )
+                            }
+                            Text(
+                                ui.clipboardTitle ?: clipUrl,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = tds.textPrimary,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            TdsWeakButton(
+                                "🎵 MP3",
+                                onClick = {
+                                    vm.quickDownloadUrl(clipUrl, ui.clipboardTitle, ui.clipboardThumb, 0, MediaMode.AUDIO)
+                                    vm.dismissClipboardSuggestion()
+                                },
+                                blueTint = true,
+                                modifier = Modifier.weight(1f),
+                            )
+                            TdsWeakButton(
+                                "🎬 MP4",
+                                onClick = {
+                                    vm.quickDownloadUrl(clipUrl, ui.clipboardTitle, ui.clipboardThumb, 0, MediaMode.VIDEO)
+                                    vm.dismissClipboardSuggestion()
+                                },
+                                modifier = Modifier.weight(1f),
+                            )
+                            TdsWeakButton(
+                                "✂️ 구간",
+                                onClick = { vm.acceptClipboardSuggestion() },
+                            )
+                        }
+                    }
+                }
             }
         }
     }

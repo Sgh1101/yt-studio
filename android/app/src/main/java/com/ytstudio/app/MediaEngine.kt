@@ -53,6 +53,46 @@ object MediaEngine {
         )
     }
 
+    suspend fun searchYouTube(query: String, limit: Int = 12): List<SearchResultUi> = withContext(Dispatchers.IO) {
+        val req = YoutubeDLRequest("ytsearch$limit:$query").apply {
+            addOption("--flat-playlist")
+            addOption("--dump-json")
+            addOption("--no-warnings")
+            addOption("--skip-download")
+        }
+        val res = YoutubeDL.getInstance().execute(req)
+        val out = res.out ?: return@withContext emptyList()
+        val items = mutableListOf<SearchResultUi>()
+        out.lineSequence().forEach { line ->
+            val trimmed = line.trim()
+            if (!trimmed.startsWith("{")) return@forEach
+            runCatching {
+                val obj = org.json.JSONObject(trimmed)
+                val id = obj.optString("id", "").trim()
+                if (id.isBlank()) return@runCatching
+                val title = obj.optString("title", "제목 없음")
+                val uploader = obj.optString("uploader", "").ifBlank {
+                    obj.optString("channel", "YouTube")
+                }
+                val dur = obj.optDouble("duration", 0.0).toInt().coerceAtLeast(0)
+                val thumb = obj.optString("thumbnail", "").ifBlank {
+                    "https://i.ytimg.com/vi/$id/hqdefault.jpg"
+                }
+                items.add(
+                    SearchResultUi(
+                        id = id,
+                        title = title,
+                        uploader = uploader,
+                        durationSec = dur,
+                        thumbnailUrl = thumb,
+                        url = "https://www.youtube.com/watch?v=$id",
+                    )
+                )
+            }
+        }
+        items
+    }
+
     fun probeLocalFile(file: File): EditorMediaUi {
         val retriever = MediaMetadataRetriever()
         var durationSec = 0f

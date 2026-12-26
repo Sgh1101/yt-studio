@@ -16,14 +16,20 @@ import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.UUID
 
-enum class MainTab { DOWNLOAD, EDITOR, LIBRARY }
+enum class MainTab { BROWSE, DOWNLOAD, EDITOR, LIBRARY }
 
 data class UiState(
-    val tab: MainTab = MainTab.DOWNLOAD,
+    val tab: MainTab = MainTab.BROWSE,
     val darkMode: Boolean = false,
     val urlInput: String = "",
     val clipboardSuggestion: String? = null,
+    val clipboardTitle: String? = null,
+    val clipboardThumb: String? = null,
     val autoAnalyzeClipboard: Boolean = true,
+    val searchQuery: String = "",
+    val isSearching: Boolean = false,
+    val searchResults: List<SearchResultUi> = emptyList(),
+    val activeBrowseVideo: SearchResultUi? = null,
     val isAnalyzing: Boolean = false,
     val errorMessage: String? = null,
     val videoInfo: VideoInfoUi? = null,
@@ -101,21 +107,28 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     /** Called when app gains focus to auto-detect copied YouTube links */
     fun checkClipboardText(clipText: String?) {
         val extracted = YouTubeUrlExtractor.extract(clipText) ?: return
-        if (extracted == lastHandledClipboardUrl || extracted == _ui.value.urlInput) return
+        if (extracted == lastHandledClipboardUrl) return
         lastHandledClipboardUrl = extracted
+        if (!_ui.value.autoAnalyzeClipboard) return
 
-        if (_ui.value.autoAnalyzeClipboard && _ui.value.videoInfo == null && !_ui.value.isAnalyzing) {
-            _ui.update {
-                it.copy(
-                    urlInput = extracted,
-                    clipboardSuggestion = null,
-                    errorMessage = null,
-                )
+        _ui.update {
+            it.copy(
+                clipboardSuggestion = extracted,
+                clipboardTitle = null,
+                clipboardThumb = null,
+            )
+        }
+        // Enrich clipboard popup with real video title & thumbnail in background
+        viewModelScope.launch {
+            val status = YTStudioApp.engineStatus.first { it !is EngineStatus.Initializing }
+            if (status !is EngineStatus.Ready) return@launch
+            runCatching { MediaEngine.fetchVideoInfo(extracted) }.onSuccess { info ->
+                _ui.update { st ->
+                    if (st.clipboardSuggestion == extracted) {
+                        st.copy(clipboardTitle = info.title, clipboardThumb = info.thumbnailUrl)
+                    } else st
+                }
             }
-            showToast("복사한 유튜브 링크를 자동 인식했어요")
-            analyzeUrl(extracted)
-        } else {
-            _ui.update { it.copy(clipboardSuggestion = extracted) }
         }
     }
 
@@ -126,6 +139,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 tab = MainTab.DOWNLOAD,
                 urlInput = url,
                 clipboardSuggestion = null,
+                clipboardTitle = null,
+                clipboardThumb = null,
                 errorMessage = null,
             )
         }
@@ -133,7 +148,135 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun dismissClipboardSuggestion() {
-        _ui.update { it.copy(clipboardSuggestion = null) }
+        _ui.update {
+            it.copy(clipboardSuggestion = null, clipboardTitle = null, clipboardThumb = null)
+        }
+    }
+
+    fun searchYouTube(overrideQuery: String? = null) {
+        val q = (overrideQuery ?: _ui.value.searchQuery).trim()
+        if (q.isBlank()) return
+        _ui.update { it.copy(searchQuery = q, isSearching = true, errorMessage = null) }
+        viewModelScope.launch {
+            val status = YTStudioApp.engineStatus.first { it !is EngineStatus.Initializing }
+            if (status is EngineStatus.Failed) {
+                _ui.update { it.copy(isSearching = false, errorMessage = "엔진 초기화 실패: ${status.message}") }
+                return@launch
+            }
+            try {
+                val results = MediaEngine.searchYouTube(q, limit = 12)
+                _ui.update { it.copy(isSearching = false, searchResults = results) }
+            } catch (e: Exception) {
+                _ui.update { it.copy(isSearching = false) }
+                showToast("검색 실패: ${e.message ?: "네트워크를 확인해 주세요"}")
+            }
+        }
+    }
+
+    fun onSearchQueryChange(q: String) {
+        _ui.update { it.copy(searchQuery = q) }
+    }
+
+    fun selectBrowseVideo(item: SearchResultUi) {
+        _ui.update { it.copy(activeBrowseVideo = item) }
+    }
+
+    fun openUrlForTrim(url: String) {
+        _ui.update {
+            it.copy(
+                tab = MainTab.DOWNLOAD,
+                urlInput = url,
+                clipboardSuggestion = null,
+                clipboardTitle = null,
+                clipboardThumb = null,
+                errorMessage = null,
+            )
+        }
+        analyzeUrl(url)
+    }
+
+    fun quickDownloadUrl(url: String, title: String?, thumb: String?, durationSec: Int, mode: MediaMode) {
+        val taskId = UUID.randomUUID().toString().take(10)
+        val ext = if (mode == MediaMode.AUDIO) "mp3" else "mp4"
+        val opts = DownloadOptions(
+            mode = mode,
+            audioFormat = "mp3",
+            audioBitrate = "320",
+            videoFormat = "mp4",
+            videoQuality = "1080",
+            embedThumbnail = true,
+            embedMetadata = true,
+        )
+        val videoStub = VideoInfoUi(
+            id = "",
+            url = url,
+            title = title?.takeIf { it.isNotBlank() } ?: "YouTube_${taskId}",
+            uploader = "YouTube",
+            durationSec = durationSec,
+            thumbnailUrl = thumb ?: "",
+            viewCount = null,
+            videoHeights = listOf(1080, 720),
+            chapters = emptyList(),
+        )
+        val task = MediaTaskUi(
+            id = taskId,
+            title = title?.takeIf { it.isNotBlank() } ?: url,
+            thumbnailUrl = thumb ?: "",
+            mode = mode,
+            format = ext,
+            status = TaskStatus.RUNNING,
+            progress = 0f,
+            stageLabel = "준비 중...",
+        )
+        _ui.update { it.copy(tasks = listOf(task) + it.tasks) }
+        showToast("${ext.uppercase()} 다운로드를 시작했어요! 보관함에서 확인하세요")
+
+        viewModelScope.launch {
+            try {
+                val status = YTStudioApp.engineStatus.first { it !is EngineStatus.Initializing }
+                if (status is EngineStatus.Failed) throw IllegalStateException(status.message)
+                val ctx = getApplication<Application>()
+                val realVideo = if (title.isNullOrBlank()) {
+                    runCatching { MediaEngine.fetchVideoInfo(url) }.getOrDefault(videoStub)
+                } else videoStub
+                val file = MediaEngine.downloadYouTube(ctx, taskId, realVideo, opts) { pct, stage ->
+                    updateTask(taskId) {
+                        it.copy(
+                            status = if (pct >= 98f) TaskStatus.PROCESSING else TaskStatus.RUNNING,
+                            progress = pct,
+                            stageLabel = stage,
+                        )
+                    }
+                }
+                val savedDir = MediaStoreHelper.exportToGalleryAndMusic(
+                    ctx,
+                    file,
+                    isAudio = mode == MediaMode.AUDIO
+                )
+                updateTask(taskId) {
+                    it.copy(
+                        title = file.name,
+                        status = TaskStatus.COMPLETED,
+                        progress = 100f,
+                        stageLabel = "저장 완료 ($savedDir)",
+                        localPath = file.absolutePath,
+                        savedDisplayPath = savedDir,
+                        fileSizeBytes = file.length(),
+                    )
+                }
+                showToast("저장 완료! ($savedDir)")
+            } catch (e: Exception) {
+                val msg = e.message ?: "알 수 없는 오류"
+                val cancelled = msg.contains("cancel", ignoreCase = true) || msg.contains("interrupt", ignoreCase = true)
+                updateTask(taskId) {
+                    it.copy(
+                        status = if (cancelled) TaskStatus.CANCELLED else TaskStatus.ERROR,
+                        stageLabel = if (cancelled) "취소됨" else "오류 발생",
+                        error = if (cancelled) null else msg.take(220),
+                    )
+                }
+            }
+        }
     }
 
     fun analyzeUrl(overrideUrl: String? = null) {

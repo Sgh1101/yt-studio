@@ -8,6 +8,15 @@ data class ChapterUi(
     val endSec: Float,
 )
 
+data class SearchResultUi(
+    val id: String,
+    val title: String,
+    val uploader: String,
+    val durationSec: Int,
+    val thumbnailUrl: String,
+    val url: String,
+)
+
 data class VideoInfoUi(
     val id: String,
     val url: String,

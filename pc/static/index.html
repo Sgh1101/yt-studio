@@ -25,11 +25,15 @@
 
       <!-- Main App Tab Switcher -->
       <nav class="main-nav" aria-label="주요 메뉴">
-        <button id="navDownloadBtn" class="main-nav-btn active" data-view="download" type="button">유튜브 받기</button>
+        <button id="navBrowseBtn" class="main-nav-btn active" data-view="browse" type="button">유튜브 탐색</button>
+        <button id="navDownloadBtn" class="main-nav-btn" data-view="download" type="button">링크 받기</button>
         <button id="navEditorBtn" class="main-nav-btn" data-view="editor" type="button">영상 · 음원 편집</button>
       </nav>
 
       <div class="topbar-actions">
+        <button id="clipWatchToggleBtn" class="clip-watch-pill active" type="button" title="유튜브 링크 복사 시 자동 다운로드 팝업">
+          자동감지 ON
+        </button>
         <div class="folder-pill" title="다운로드 저장 위치">
           <span class="folder-label">저장 위치</span>
           <span id="downloadDirText" class="folder-path">불러오는 중...</span>
@@ -43,9 +47,79 @@
     </header>
 
     <!-- ======================================================
+         VIEW 0: IN-APP YOUTUBE SEARCH & WATCH
+         ====================================================== -->
+    <main id="browseView" class="view-section">
+      <section class="tds-card hero-card">
+        <div class="hero-head">
+          <h2>앱 안에서 유튜브를 바로 검색하고 받으세요</h2>
+          <p class="sub-copy">영상을 바로 재생해 보면서 우측 하단 플로팅 버튼으로 즉시 MP3 · MP4 다운로드할 수 있어요.</p>
+        </div>
+
+        <div class="url-row">
+          <div class="tds-input-box">
+            <input
+              id="ytSearchInput"
+              type="text"
+              placeholder="노래 제목, 가수, 영상 키워드를 검색해 보세요..."
+              autocomplete="off"
+            />
+          </div>
+          <button id="ytSearchBtn" class="tds-btn-primary" type="button">검색</button>
+        </div>
+
+        <div class="search-chips">
+          <button class="tds-chip-sm search-preset" data-q="최신 인기 음악 플레이리스트" type="button">🎵 인기 음악</button>
+          <button class="tds-chip-sm search-preset" data-q="K-POP 최신곡 MV" type="button">🔥 K-POP</button>
+          <button class="tds-chip-sm search-preset" data-q="작업할 때 듣기 좋은 로파이" type="button">🎧 로파이</button>
+          <button class="tds-chip-sm search-preset" data-q="영화 OST 명곡 모음" type="button">🎻 OST</button>
+          <button class="tds-chip-sm search-preset" data-q="운동할 때 듣는 신나는 노래" type="button">⚡ 운동 BGM</button>
+        </div>
+        <div id="searchError" class="tds-alert hidden"></div>
+      </section>
+
+      <!-- Active In-App YouTube Player -->
+      <section id="browsePlayerCard" class="tds-card browse-player-card hidden">
+        <div class="browse-player-grid">
+          <div class="player-frame">
+            <iframe
+              id="browseIframe"
+              src=""
+              title="YouTube player"
+              frameborder="0"
+              allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
+              allowfullscreen
+            ></iframe>
+          </div>
+          <div class="browse-player-side">
+            <div class="browse-now-badge">지금 재생 중</div>
+            <h3 id="bpTitle" class="video-title">영상 제목</h3>
+            <div id="bpMeta" class="video-meta">채널 · 00:00</div>
+            <div class="browse-quick-actions">
+              <button id="bpMp3Btn" class="tds-btn-cta" type="button">🎵 MP3 (320k) 바로 받기</button>
+              <button id="bpMp4Btn" class="tds-btn-weak-blue" style="width:100%;height:46px;font-size:14px;" type="button">🎬 MP4 (1080p) 바로 받기</button>
+              <button id="bpTrimBtn" class="tds-btn-weak" style="width:100%;" type="button">✂️ 구간 자르기 · 상세 설정</button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Search Results Grid -->
+      <section id="searchResultsSection" class="tds-card hidden">
+        <div class="queue-head" style="justify-content:space-between;">
+          <div style="display:flex;align-items:center;gap:8px;">
+            <h3 id="searchResultsTitle">검색 결과</h3>
+            <span id="searchCountBadge" class="count-pill">0</span>
+          </div>
+        </div>
+        <div id="searchResultsGrid" class="search-grid"></div>
+      </section>
+    </main>
+
+    <!-- ======================================================
          VIEW 1: YOUTUBE DOWNLOAD
          ====================================================== -->
-    <main id="downloadView" class="view-section">
+    <main id="downloadView" class="view-section hidden">
       <!-- Hero Search / URL Card -->
       <section class="tds-card hero-card">
         <div class="hero-head">
@@ -513,6 +587,40 @@
         <button id="closeModalBtn" class="tds-btn-weak-sm" type="button">닫기</button>
       </div>
       <div id="modalBody" class="modal-body"></div>
+    </div>
+  </div>
+
+  <!-- Floating Quick Download Button (Bottom-Right) -->
+  <div id="fabWrap" class="fab-wrap hidden">
+    <div id="fabMenu" class="fab-menu hidden">
+      <div id="fabVideoTitle" class="fab-menu-title">선택한 영상</div>
+      <button id="fabMp3Btn" class="fab-action primary" type="button">🎵 MP3 (320k) 바로 받기</button>
+      <button id="fabMp4Btn" class="fab-action" type="button">🎬 MP4 (1080p) 바로 받기</button>
+      <button id="fabTrimBtn" class="fab-action" type="button">✂️ 구간 잘라서 받기</button>
+    </div>
+    <button id="fabToggleBtn" class="fab-btn" type="button">
+      <span class="fab-icon">⬇</span>
+      <span>바로 받기</span>
+    </button>
+  </div>
+
+  <!-- Compact Clipboard Auto-Detect Popup (Bottom-Right) -->
+  <div id="clipPopup" class="clip-popup hidden">
+    <div class="clip-popup-head">
+      <span class="clip-popup-tag">🔗 유튜브 링크 복사됨 · 다운로드할까요?</span>
+      <button id="clipCloseBtn" class="clip-close" type="button" aria-label="닫기">✕</button>
+    </div>
+    <div class="clip-popup-body">
+      <img id="clipThumb" class="clip-thumb hidden" alt="" />
+      <div style="min-width:0;flex:1;">
+        <div id="clipTitle" class="clip-title">링크 정보 확인 중...</div>
+        <div id="clipMeta" class="clip-meta"></div>
+      </div>
+    </div>
+    <div class="clip-popup-actions">
+      <button id="clipMp3Btn" class="tds-btn-primary clip-btn" type="button">🎵 MP3</button>
+      <button id="clipMp4Btn" class="tds-btn-weak-blue clip-btn" type="button">🎬 MP4</button>
+      <button id="clipOpenBtn" class="tds-btn-weak-sm clip-btn-sm" type="button">✂️ 구간 설정</button>
     </div>
   </div>
 

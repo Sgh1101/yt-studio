@@ -1,4 +1,5 @@
 import asyncio
+import ctypes
 import json
 import os
 import re
@@ -62,6 +63,7 @@ for _candidate in (BASE_DIR / "bin", RESOURCE_DIR / "bin"):
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     load_history()
+    start_clipboard_watcher()
     yield
 
 
@@ -74,6 +76,270 @@ cancel_flags: Dict[str, bool] = {}
 editor_files: Dict[str, str] = {}
 
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+YT_URL_RE = re.compile(
+    r"https?://(?:(?:www|m|music)\.)?(?:youtube\.com/(?:watch\?[^\s\"<>]+|shorts/[A-Za-z0-9_-]+[^\s\"<>]*|live/[A-Za-z0-9_-]+[^\s\"<>]*)|youtu\.be/[A-Za-z0-9_-]+[^\s\"<>]*)",
+    re.IGNORECASE,
+)
+
+clipboard_lock = threading.Lock()
+clipboard_state: Dict[str, Any] = {
+    "seq": 0,
+    "url": None,
+    "title": None,
+    "thumbnail": None,
+    "duration": 0,
+    "uploader": None,
+    "dismissed_seq": 0,
+    "enabled": True,
+}
+_watcher_started = False
+_active_popup_lock = threading.Lock()
+
+
+def read_windows_clipboard_text() -> Optional[str]:
+    if os.name != "nt":
+        return None
+    CF_UNICODETEXT = 13
+    user32 = ctypes.windll.user32
+    kernel32 = ctypes.windll.kernel32
+    kernel32.GlobalLock.restype = ctypes.c_void_p
+    kernel32.GlobalLock.argtypes = [ctypes.c_void_p]
+    kernel32.GlobalUnlock.argtypes = [ctypes.c_void_p]
+    user32.GetClipboardData.restype = ctypes.c_void_p
+
+    if not user32.OpenClipboard(0):
+        return None
+    try:
+        handle = user32.GetClipboardData(CF_UNICODETEXT)
+        if not handle:
+            return None
+        ptr = kernel32.GlobalLock(handle)
+        if not ptr:
+            return None
+        try:
+            return ctypes.wstring_at(ptr)
+        finally:
+            kernel32.GlobalUnlock(handle)
+    except Exception:
+        return None
+    finally:
+        user32.CloseClipboard()
+
+
+def extract_youtube_url(text: Optional[str]) -> Optional[str]:
+    if not text:
+        return None
+    m = YT_URL_RE.search(text)
+    if not m:
+        return None
+    return m.group(0).rstrip(".,)]>\"'")
+
+
+def show_windows_corner_popup(url: str, title: Optional[str] = None) -> None:
+    """Shows a small, unobtrusive Toss-style floating popup at bottom-right of the screen."""
+    if os.name != "nt":
+        return
+
+    def _run() -> None:
+        if not _active_popup_lock.acquire(blocking=False):
+            return
+        try:
+            import tkinter as tk
+
+            root = tk.Tk()
+            root.overrideredirect(True)
+            root.attributes("-topmost", True)
+            root.configure(bg="#ffffff")
+
+            w, h = 340, 132
+            sw = root.winfo_screenwidth()
+            sh = root.winfo_screenheight()
+            x = sw - w - 20
+            y = sh - h - 64
+            root.geometry(f"{w}x{h}+{x}+{y}")
+
+            # Outer subtle border frame
+            outer = tk.Frame(root, bg="#d1d6db", padx=1, pady=1)
+            outer.pack(fill="both", expand=True)
+            card = tk.Frame(outer, bg="#ffffff", padx=16, pady=12)
+            card.pack(fill="both", expand=True)
+
+            top = tk.Frame(card, bg="#ffffff")
+            top.pack(fill="x")
+            tk.Label(
+                top,
+                text="▶ YT Studio · 복사한 유튜브를 받을까요?",
+                bg="#ffffff",
+                fg="#3182f6",
+                font=("Malgun Gothic", 9, "bold"),
+            ).pack(side="left")
+
+            def close_popup() -> None:
+                try:
+                    root.destroy()
+                except Exception:
+                    pass
+
+            tk.Button(
+                top,
+                text="✕",
+                command=close_popup,
+                bg="#ffffff",
+                fg="#8b95a1",
+                activebackground="#f2f4f6",
+                bd=0,
+                font=("Malgun Gothic", 9, "bold"),
+                cursor="hand2",
+            ).pack(side="right")
+
+            display_title = (title or url).strip()
+            if len(display_title) > 40:
+                display_title = display_title[:39] + "…"
+            tk.Label(
+                card,
+                text=display_title,
+                bg="#ffffff",
+                fg="#191f28",
+                font=("Malgun Gothic", 10, "bold"),
+                anchor="w",
+            ).pack(fill="x", pady=(6, 10))
+
+            btns = tk.Frame(card, bg="#ffffff")
+            btns.pack(fill="x")
+
+            def quick_dl(mode: str, fmt: str, qual: str) -> None:
+                start_download(
+                    DownloadRequest(
+                        url=url,
+                        title=title,
+                        mode=mode,
+                        format=fmt,
+                        quality=qual,
+                        embed_thumbnail=True,
+                        embed_metadata=True,
+                    )
+                )
+                close_popup()
+
+            tk.Button(
+                btns,
+                text="🎵 MP3 바로 받기",
+                command=lambda: quick_dl("audio", "mp3", "320"),
+                bg="#3182f6",
+                fg="#ffffff",
+                activebackground="#2272eb",
+                activeforeground="#ffffff",
+                bd=0,
+                padx=12,
+                pady=6,
+                font=("Malgun Gothic", 9, "bold"),
+                cursor="hand2",
+            ).pack(side="left", padx=(0, 6))
+
+            tk.Button(
+                btns,
+                text="🎬 MP4 받기",
+                command=lambda: quick_dl("video", "mp4", "1080"),
+                bg="#e8f3ff",
+                fg="#3182f6",
+                activebackground="#d0e5ff",
+                activeforeground="#3182f6",
+                bd=0,
+                padx=12,
+                pady=6,
+                font=("Malgun Gothic", 9, "bold"),
+                cursor="hand2",
+            ).pack(side="left")
+
+            # Auto-dismiss after 12 seconds
+            root.after(12000, close_popup)
+            root.mainloop()
+        except Exception:
+            pass
+        finally:
+            _active_popup_lock.release()
+
+    threading.Thread(target=_run, daemon=True).start()
+
+
+def _is_main_window_foreground() -> bool:
+    if os.name != "nt":
+        return True
+    try:
+        user32 = ctypes.windll.user32
+        hwnd = user32.GetForegroundWindow()
+        if not hwnd:
+            return False
+        length = user32.GetWindowTextLengthW(hwnd)
+        buf = ctypes.create_unicode_buffer(length + 1)
+        user32.GetWindowTextW(hwnd, buf, length + 1)
+        return "YT Studio" in buf.value
+    except Exception:
+        return False
+
+
+def start_clipboard_watcher() -> None:
+    global _watcher_started
+    if _watcher_started:
+        return
+    _watcher_started = True
+
+    saved = load_settings()
+    with clipboard_lock:
+        clipboard_state["enabled"] = bool(saved.get("clipboard_watch", True))
+
+    def _loop() -> None:
+        last_seen = extract_youtube_url(read_windows_clipboard_text())
+        while True:
+            time.sleep(0.7)
+            with clipboard_lock:
+                enabled = clipboard_state["enabled"]
+            if not enabled:
+                continue
+            cur = extract_youtube_url(read_windows_clipboard_text())
+            if cur and cur != last_seen:
+                last_seen = cur
+                with clipboard_lock:
+                    clipboard_state["seq"] += 1
+                    seq = clipboard_state["seq"]
+                    clipboard_state["url"] = cur
+                    clipboard_state["title"] = None
+                    clipboard_state["thumbnail"] = None
+                    clipboard_state["duration"] = 0
+                    clipboard_state["uploader"] = None
+
+                # Fetch quick metadata in background
+                def _enrich(target_url: str, target_seq: int) -> None:
+                    title: Optional[str] = None
+                    thumb: Optional[str] = None
+                    dur = 0.0
+                    uploader: Optional[str] = None
+                    try:
+                        with yt_dlp.YoutubeDL(
+                            {"quiet": True, "no_warnings": True, "skip_download": True, "noplaylist": True}
+                        ) as ydl:
+                            info = ydl.extract_info(target_url, download=False)
+                            if info:
+                                title = info.get("title")
+                                thumb = info.get("thumbnail")
+                                dur = float(info.get("duration") or 0)
+                                uploader = info.get("uploader") or info.get("channel")
+                    except Exception:
+                        pass
+                    with clipboard_lock:
+                        if clipboard_state["seq"] == target_seq:
+                            clipboard_state["title"] = title
+                            clipboard_state["thumbnail"] = thumb
+                            clipboard_state["duration"] = dur
+                            clipboard_state["uploader"] = uploader
+                    # If user is in Chrome/another app, show native bottom-right mini popup!
+                    if not _is_main_window_foreground():
+                        show_windows_corner_popup(target_url, title)
+
+                threading.Thread(target=_enrich, args=(cur, seq), daemon=True).start()
+
+    threading.Thread(target=_loop, daemon=True).start()
 
 
 class DownloadCancelled(Exception):
@@ -1096,6 +1362,79 @@ def editor_process(req: EditRequest) -> Dict[str, Any]:
     )
     worker.start()
     return task
+
+
+class SearchRequest(BaseModel):
+    query: str
+    limit: int = 12
+
+
+class ClipboardToggleRequest(BaseModel):
+    enabled: bool
+
+
+@app.post("/api/search")
+def search_youtube(req: SearchRequest) -> Dict[str, Any]:
+    q = req.query.strip()
+    if not q:
+        raise HTTPException(status_code=400, detail="검색어를 입력해 주세요.")
+    limit = max(1, min(20, int(req.limit or 12)))
+    ydl_opts = {
+        "quiet": True,
+        "no_warnings": True,
+        "skip_download": True,
+        "extract_flat": True,
+    }
+    try:
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            res = ydl.extract_info(f"ytsearch{limit}:{q}", download=False)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"유튜브 검색 실패: {exc}")
+
+    items: List[Dict[str, Any]] = []
+    for entry in (res or {}).get("entries") or []:
+        if not entry:
+            continue
+        vid = entry.get("id")
+        if not vid:
+            continue
+        thumbs = entry.get("thumbnails") or []
+        thumb = entry.get("thumbnail") or (thumbs[-1]["url"] if thumbs else f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg")
+        items.append(
+            {
+                "id": vid,
+                "title": entry.get("title") or "제목 없음",
+                "uploader": entry.get("uploader") or entry.get("channel") or "YouTube",
+                "duration": float(entry.get("duration") or 0),
+                "view_count": entry.get("view_count"),
+                "thumbnail": thumb,
+                "url": f"https://www.youtube.com/watch?v={vid}",
+            }
+        )
+    return {"query": q, "items": items}
+
+
+@app.get("/api/clipboard/latest")
+def get_clipboard_latest() -> Dict[str, Any]:
+    with clipboard_lock:
+        return dict(clipboard_state)
+
+
+@app.post("/api/clipboard/dismiss")
+def dismiss_clipboard() -> Dict[str, Any]:
+    with clipboard_lock:
+        clipboard_state["dismissed_seq"] = clipboard_state["seq"]
+    return {"ok": True}
+
+
+@app.post("/api/clipboard/toggle")
+def toggle_clipboard(req: ClipboardToggleRequest) -> Dict[str, Any]:
+    with clipboard_lock:
+        clipboard_state["enabled"] = req.enabled
+    settings = load_settings()
+    settings["clipboard_watch"] = req.enabled
+    save_settings(settings)
+    return {"enabled": req.enabled}
 
 
 def find_free_port(start_port: int = 8785, max_tries: int = 20) -> int:

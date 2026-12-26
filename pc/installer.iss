@@ -1,7 +1,7 @@
 [Setup]
 AppId={{7E8C9F2A-4B13-4D6A-9E8F-31C5A72B9011}
 AppName=YT Studio
-AppVersion=1.2.0
+AppVersion=1.3.0
 AppPublisher=YT Studio
 DefaultDirName={localappdata}\Programs\YT Studio
 DefaultGroupName=YT Studio

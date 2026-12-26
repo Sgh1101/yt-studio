@@ -1339,3 +1339,335 @@ button:disabled {
     transform: translate(-50%, 0);
   }
 }
+
+/* ==========================================================
+   In-App YouTube Search, Floating Button & Clipboard Popup
+   ========================================================== */
+.clip-watch-pill {
+  font-size: 12px;
+  font-weight: 700;
+  padding: 7px 12px;
+  border-radius: 12px;
+  background: var(--bg-card);
+  color: var(--text-muted);
+  box-shadow: var(--shadow-card);
+  white-space: nowrap;
+}
+
+.clip-watch-pill.active {
+  background: var(--blue50);
+  color: var(--blue500);
+}
+
+.search-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.browse-player-grid {
+  display: grid;
+  grid-template-columns: 1.4fr 1fr;
+  gap: 20px;
+  align-items: center;
+}
+
+@media (max-width: 820px) {
+  .browse-player-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.browse-player-side {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.browse-now-badge {
+  align-self: flex-start;
+  font-size: 11px;
+  font-weight: 700;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: var(--blue50);
+  color: var(--blue500);
+}
+
+.browse-quick-actions {
+  margin-top: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.search-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
+  gap: 14px;
+}
+
+.search-card {
+  background: var(--bg-subtle);
+  border-radius: 16px;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  transition: transform 0.16s ease, box-shadow 0.16s ease;
+}
+
+.search-card:hover {
+  transform: translateY(-2px);
+  box-shadow: var(--shadow-float);
+}
+
+.search-thumb-wrap {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  background: #101218;
+  cursor: pointer;
+  overflow: hidden;
+}
+
+.search-thumb-wrap img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.search-dur {
+  position: absolute;
+  right: 8px;
+  bottom: 8px;
+  background: rgba(0, 0, 0, 0.78);
+  color: #fff;
+  font-size: 11px;
+  font-weight: 700;
+  padding: 2px 7px;
+  border-radius: 6px;
+  font-variant-numeric: tabular-nums;
+}
+
+.search-card-body {
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  flex: 1;
+}
+
+.search-card-title {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--text-primary);
+  line-height: 1.38;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  cursor: pointer;
+}
+
+.search-card-meta {
+  font-size: 12px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.search-card-btns {
+  margin-top: auto;
+  padding-top: 8px;
+  display: flex;
+  gap: 6px;
+}
+
+.search-card-btns button {
+  flex: 1;
+  font-size: 12px;
+  font-weight: 700;
+  padding: 7px 6px;
+  border-radius: 9px;
+}
+
+/* Floating Action Button (Bottom-Right) */
+.fab-wrap {
+  position: fixed;
+  right: 24px;
+  bottom: 24px;
+  z-index: 140;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 10px;
+}
+
+.fab-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  height: 50px;
+  padding: 0 20px;
+  border-radius: 999px;
+  background: var(--blue500);
+  color: #ffffff;
+  font-size: 14px;
+  font-weight: 700;
+  box-shadow: 0 10px 26px rgba(49, 130, 246, 0.4);
+}
+
+.fab-btn:hover {
+  background: var(--blue600);
+  transform: translateY(-2px);
+}
+
+.fab-menu {
+  width: 240px;
+  background: var(--bg-card);
+  border: 1px solid var(--border-subtle);
+  border-radius: 18px;
+  padding: 12px;
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.18);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.fab-menu-title {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--text-muted);
+  padding: 2px 6px 6px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.fab-action {
+  width: 100%;
+  text-align: left;
+  padding: 10px 12px;
+  border-radius: 11px;
+  font-size: 13px;
+  font-weight: 600;
+  background: var(--bg-subtle);
+  color: var(--text-primary);
+}
+
+.fab-action:hover {
+  background: var(--bg-control-hover);
+}
+
+.fab-action.primary {
+  background: var(--blue50);
+  color: var(--blue500);
+  font-weight: 700;
+}
+
+/* Compact Clipboard Auto-Detect Popup (Bottom-Right, sits cleanly above FAB if both shown) */
+.clip-popup {
+  position: fixed;
+  right: 24px;
+  bottom: 86px;
+  width: min(350px, calc(100vw - 32px));
+  background: var(--bg-card);
+  border: 1.5px solid var(--blue500);
+  border-radius: 20px;
+  padding: 14px 16px;
+  box-shadow: 0 16px 40px rgba(2, 9, 19, 0.22);
+  z-index: 160;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  animation: clipSlideIn 0.22s ease;
+}
+
+@keyframes clipSlideIn {
+  from {
+    opacity: 0;
+    transform: translateY(14px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.clip-popup-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.clip-popup-tag {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--blue500);
+}
+
+.clip-close {
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 14px;
+  padding: 2px 6px;
+  border-radius: 6px;
+}
+
+.clip-close:hover {
+  background: var(--bg-control);
+  color: var(--text-primary);
+}
+
+.clip-popup-body {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.clip-thumb {
+  width: 64px;
+  height: 40px;
+  border-radius: 8px;
+  object-fit: cover;
+  flex-shrink: 0;
+  background: var(--bg-control);
+}
+
+.clip-title {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.clip-meta {
+  font-size: 11px;
+  color: var(--text-muted);
+  margin-top: 2px;
+}
+
+.clip-popup-actions {
+  display: flex;
+  gap: 6px;
+}
+
+.clip-btn {
+  flex: 1;
+  height: 36px !important;
+  padding: 0 10px !important;
+  font-size: 12px !important;
+  border-radius: 10px !important;
+}
+
+.clip-btn-sm {
+  height: 36px;
+  padding: 0 10px;
+  font-size: 12px;
+}

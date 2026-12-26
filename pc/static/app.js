@@ -1,7 +1,12 @@
 const state = {
-  view: "download",
+  view: "browse",
   video: null,
   playlist: null,
+  browseActive: null,
+  searchItems: [],
+  clipSeq: 0,
+  clipCurrent: null,
+  clipEnabled: true,
   mode: "audio",
   audioFormat: "mp3",
   videoFormat: "mp4",
@@ -104,10 +109,223 @@ function showError(msg) {
    ========================================================== */
 function switchView(view) {
   state.view = view;
+  $("browseView").classList.toggle("hidden", view !== "browse");
   $("downloadView").classList.toggle("hidden", view !== "download");
   $("editorView").classList.toggle("hidden", view !== "editor");
+  $("navBrowseBtn").classList.toggle("active", view === "browse");
   $("navDownloadBtn").classList.toggle("active", view === "download");
   $("navEditorBtn").classList.toggle("active", view === "editor");
+  updateFabVisibility();
+}
+
+function getActiveQuickVideo() {
+  if (state.view === "browse" && state.browseActive) return state.browseActive;
+  if (state.view === "download" && state.video) {
+    return {
+      id: state.video.id,
+      url: state.video.webpage_url,
+      title: state.video.title,
+      thumbnail: state.video.thumbnail,
+      duration: state.video.duration,
+      uploader: state.video.uploader,
+    };
+  }
+  return state.browseActive || (state.video ? {
+    id: state.video.id,
+    url: state.video.webpage_url,
+    title: state.video.title,
+    thumbnail: state.video.thumbnail,
+    duration: state.video.duration,
+    uploader: state.video.uploader,
+  } : null);
+}
+
+function updateFabVisibility() {
+  const active = getActiveQuickVideo();
+  const wrap = $("fabWrap");
+  if (!active || state.view === "editor") {
+    wrap.classList.add("hidden");
+    $("fabMenu").classList.add("hidden");
+    return;
+  }
+  wrap.classList.remove("hidden");
+  $("fabVideoTitle").textContent = active.title || "선택한 영상";
+}
+
+async function quickDownloadItem(item, mode, format, quality) {
+  if (!item || !item.url) return;
+  try {
+    const res = await fetch("/api/download", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        url: item.url,
+        title: item.title || null,
+        thumbnail: item.thumbnail || null,
+        duration: item.duration || null,
+        mode,
+        format,
+        quality,
+        embed_thumbnail: true,
+        embed_metadata: true,
+      }),
+    });
+    if (!res.ok) {
+      const err = await res.json();
+      throw new Error(err.detail || "다운로드 시작 실패");
+    }
+    showToast(`${format.toUpperCase()} 다운로드를 시작했어요`);
+    await refreshTasks(true);
+  } catch (err) {
+    showToast(err.message);
+  }
+}
+
+function openItemForTrim(url) {
+  $("fabMenu").classList.add("hidden");
+  switchView("download");
+  $("urlInput").value = url;
+  analyzeUrl();
+  window.scrollTo({ top: 0, behavior: "smooth" });
+}
+
+/* ==========================================================
+   In-App YouTube Search & Watch
+   ========================================================== */
+async function runYouTubeSearch(overrideQuery) {
+  const q = (overrideQuery !== undefined ? overrideQuery : $("ytSearchInput").value).trim();
+  if (!q) return;
+  $("ytSearchInput").value = q;
+  const errEl = $("searchError");
+  errEl.classList.add("hidden");
+
+  const btn = $("ytSearchBtn");
+  btn.disabled = true;
+  btn.textContent = "검색 중...";
+  try {
+    const res = await fetch("/api/search", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ query: q, limit: 12 }),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.detail || "검색에 실패했어요.");
+    state.searchItems = data.items || [];
+    renderSearchResults(q, state.searchItems);
+  } catch (err) {
+    errEl.textContent = err.message;
+    errEl.classList.remove("hidden");
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "검색";
+  }
+}
+
+function playBrowseVideo(item) {
+  state.browseActive = item;
+  $("browsePlayerCard").classList.remove("hidden");
+  $("browseIframe").src = `https://www.youtube.com/embed/${item.id}?autoplay=1&rel=0`;
+  $("bpTitle").textContent = item.title;
+  const parts = [item.uploader || "YouTube"];
+  if (item.duration) parts.push(formatSec(item.duration));
+  if (item.view_count) parts.push(`조회수 ${Number(item.view_count).toLocaleString()}회`);
+  $("bpMeta").textContent = parts.join(" · ");
+  updateFabVisibility();
+  $("browsePlayerCard").scrollIntoView({ behavior: "smooth", block: "nearest" });
+}
+
+function renderSearchResults(query, items) {
+  $("searchResultsSection").classList.remove("hidden");
+  $("searchResultsTitle").textContent = `'${query}' 검색 결과`;
+  $("searchCountBadge").textContent = items.length;
+  const grid = $("searchResultsGrid");
+  if (!items.length) {
+    grid.innerHTML = '<div class="empty-state">검색 결과가 없어요. 다른 키워드로 찾아보세요.</div>';
+    return;
+  }
+  grid.innerHTML = items
+    .map(
+      (it, idx) => `
+      <div class="search-card">
+        <div class="search-thumb-wrap" onclick="selectSearchItem(${idx})">
+          <img src="${it.thumbnail}" alt="" loading="lazy" />
+          ${it.duration ? `<span class="search-dur">${formatSec(it.duration)}</span>` : ""}
+        </div>
+        <div class="search-card-body">
+          <div class="search-card-title" onclick="selectSearchItem(${idx})" title="${escapeHtml(it.title)}">${escapeHtml(it.title)}</div>
+          <div class="search-card-meta">${escapeHtml(it.uploader)}</div>
+          <div class="search-card-btns">
+            <button class="tds-btn-weak-blue" onclick="quickSearchDl(${idx}, 'audio')">🎵 MP3</button>
+            <button class="tds-btn-weak-sm" onclick="quickSearchDl(${idx}, 'video')">🎬 MP4</button>
+            <button class="tds-btn-weak-sm" onclick="trimSearchItem(${idx})" title="구간 자르기">✂️</button>
+          </div>
+        </div>
+      </div>
+    `
+    )
+    .join("");
+}
+
+window.selectSearchItem = (idx) => {
+  const item = state.searchItems[idx];
+  if (item) playBrowseVideo(item);
+};
+
+window.quickSearchDl = (idx, mode) => {
+  const item = state.searchItems[idx];
+  if (!item) return;
+  if (mode === "audio") quickDownloadItem(item, "audio", "mp3", "320");
+  else quickDownloadItem(item, "video", "mp4", "1080");
+};
+
+window.trimSearchItem = (idx) => {
+  const item = state.searchItems[idx];
+  if (item) openItemForTrim(item.url);
+};
+
+/* ==========================================================
+   Global Clipboard Auto-Detect Popup Sync
+   ========================================================== */
+function updateClipToggleUI() {
+  const btn = $("clipWatchToggleBtn");
+  btn.classList.toggle("active", state.clipEnabled);
+  btn.textContent = state.clipEnabled ? "자동감지 ON" : "자동감지 OFF";
+}
+
+async function pollClipboard() {
+  try {
+    const res = await fetch("/api/clipboard/latest");
+    const data = await res.json();
+    state.clipEnabled = Boolean(data.enabled);
+    updateClipToggleUI();
+
+    const popup = $("clipPopup");
+    if (data.enabled && data.url && data.seq > data.dismissed_seq) {
+      state.clipSeq = data.seq;
+      state.clipCurrent = data;
+      $("clipTitle").textContent = data.title || data.url;
+      const metaParts = [];
+      if (data.uploader) metaParts.push(data.uploader);
+      if (data.duration) metaParts.push(formatSec(data.duration));
+      $("clipMeta").textContent = metaParts.join(" · ") || "유튜브 링크 감지됨";
+      const thumb = $("clipThumb");
+      if (data.thumbnail) {
+        thumb.src = data.thumbnail;
+        thumb.classList.remove("hidden");
+      } else {
+        thumb.classList.add("hidden");
+      }
+      popup.classList.remove("hidden");
+    } else {
+      popup.classList.add("hidden");
+    }
+  } catch (_) {}
+  setTimeout(pollClipboard, 1200);
+}
+
+async function dismissClipPopup() {
+  $("clipPopup").classList.add("hidden");
+  await fetch("/api/clipboard/dismiss", { method: "POST" }).catch(() => {});
 }
 
 function setDownloadMode(mode) {
@@ -253,6 +471,7 @@ function renderVideoWorkspace(info) {
 
   setDownloadMode(state.mode);
   updateTrimUI();
+  updateFabVisibility();
 }
 
 function renderPlaylistWorkspace(info) {
@@ -389,6 +608,7 @@ async function startPlaylistDownload() {
   }
   showToast(`${checked.length}개 항목 다운로드를 시작했어요`);
   await refreshTasks(true);
+  pollClipboard();
 }
 
 /* ==========================================================
@@ -744,8 +964,67 @@ async function init() {
   }
 
   // Main nav
+  $("navBrowseBtn").addEventListener("click", () => switchView("browse"));
   $("navDownloadBtn").addEventListener("click", () => switchView("download"));
   $("navEditorBtn").addEventListener("click", () => switchView("editor"));
+
+  // In-app YouTube Search & Watch
+  $("ytSearchBtn").addEventListener("click", () => runYouTubeSearch());
+  $("ytSearchInput").addEventListener("keydown", (e) => {
+    if (e.key === "Enter") runYouTubeSearch();
+  });
+  document.querySelectorAll(".search-preset").forEach((btn) => {
+    btn.addEventListener("click", () => runYouTubeSearch(btn.dataset.q));
+  });
+  $("bpMp3Btn").addEventListener("click", () => quickDownloadItem(state.browseActive, "audio", "mp3", "320"));
+  $("bpMp4Btn").addEventListener("click", () => quickDownloadItem(state.browseActive, "video", "mp4", "1080"));
+  $("bpTrimBtn").addEventListener("click", () => {
+    if (state.browseActive) openItemForTrim(state.browseActive.url);
+  });
+
+  // Floating Action Button (FAB)
+  $("fabToggleBtn").addEventListener("click", () => {
+    $("fabMenu").classList.toggle("hidden");
+  });
+  $("fabMp3Btn").addEventListener("click", () => {
+    $("fabMenu").classList.add("hidden");
+    quickDownloadItem(getActiveQuickVideo(), "audio", "mp3", "320");
+  });
+  $("fabMp4Btn").addEventListener("click", () => {
+    $("fabMenu").classList.add("hidden");
+    quickDownloadItem(getActiveQuickVideo(), "video", "mp4", "1080");
+  });
+  $("fabTrimBtn").addEventListener("click", () => {
+    const active = getActiveQuickVideo();
+    if (active) openItemForTrim(active.url);
+  });
+
+  // Clipboard Auto-Detect Toggle & Mini Popup
+  $("clipWatchToggleBtn").addEventListener("click", async () => {
+    const next = !state.clipEnabled;
+    const res = await fetch("/api/clipboard/toggle", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ enabled: next }),
+    });
+    const d = await res.json();
+    state.clipEnabled = Boolean(d.enabled);
+    updateClipToggleUI();
+    showToast(state.clipEnabled ? "유튜브 링크 자동 감지를 켰어요" : "링크 자동 감지를 껐어요");
+  });
+  $("clipCloseBtn").addEventListener("click", dismissClipPopup);
+  $("clipMp3Btn").addEventListener("click", () => {
+    if (state.clipCurrent) quickDownloadItem(state.clipCurrent, "audio", "mp3", "320");
+    dismissClipPopup();
+  });
+  $("clipMp4Btn").addEventListener("click", () => {
+    if (state.clipCurrent) quickDownloadItem(state.clipCurrent, "video", "mp4", "1080");
+    dismissClipPopup();
+  });
+  $("clipOpenBtn").addEventListener("click", () => {
+    if (state.clipCurrent) openItemForTrim(state.clipCurrent.url);
+    dismissClipPopup();
+  });
 
   // Quick audio/video cards & workspace tabs
   document.querySelectorAll(".quick-mode-card").forEach((card) => {
@@ -997,6 +1276,7 @@ async function init() {
   $("modalBackdrop").addEventListener("click", closeModal);
 
   await refreshTasks(true);
+  pollClipboard();
 }
 
 init();

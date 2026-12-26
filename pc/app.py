@@ -21,6 +21,7 @@ if sys.stderr is None:
     sys.stderr = open(os.devnull, "w", encoding="utf-8")
 
 from fastapi import FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
@@ -68,7 +69,17 @@ async def lifespan(_app: FastAPI):
 
 
 app = FastAPI(title="YT Studio Downloader", lifespan=lifespan)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+_server_port: int = 8785
+_main_window: Any = None
+_yt_window: Any = None
 
 tasks_lock = threading.Lock()
 tasks: Dict[str, Dict[str, Any]] = {}
@@ -1437,6 +1448,192 @@ def toggle_clipboard(req: ClipboardToggleRequest) -> Dict[str, Any]:
     return {"enabled": req.enabled}
 
 
+class OpenTrimRequest(BaseModel):
+    url: str
+
+
+def _build_yt_overlay_js(port: int) -> str:
+    return f"""
+(function() {{
+  if (window.__ytStudioFabInstalled) return;
+  window.__ytStudioFabInstalled = true;
+  const API = "http://127.0.0.1:{port}";
+
+  const style = document.createElement("style");
+  style.textContent = `
+    #yts-fab-wrap {{
+      position: fixed; right: 24px; bottom: 24px; z-index: 2147483647;
+      display: flex; flex-direction: column; align-items: flex-end; gap: 10px;
+      font-family: "Malgun Gothic", -apple-system, sans-serif;
+    }}
+    #yts-fab-btn {{
+      background: #3182f6; color: #fff; border: none; border-radius: 999px;
+      height: 50px; padding: 0 20px; font-size: 14px; font-weight: 700;
+      cursor: pointer; box-shadow: 0 10px 26px rgba(49,130,246,0.45);
+      display: flex; align-items: center; gap: 8px;
+    }}
+    #yts-fab-btn:hover {{ background: #2272eb; }}
+    #yts-fab-menu {{
+      display: none; width: 230px; background: #fff; color: #191f28;
+      border: 1px solid #e5e8eb; border-radius: 18px; padding: 12px;
+      box-shadow: 0 14px 36px rgba(0,0,0,0.22); flex-direction: column; gap: 6px;
+    }}
+    #yts-fab-menu.open {{ display: flex; }}
+    .yts-m-title {{
+      font-size: 12px; font-weight: 700; color: #6b7684; padding: 2px 4px 6px;
+      white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    }}
+    .yts-m-btn {{
+      width: 100%; text-align: left; border: none; border-radius: 11px;
+      padding: 10px 12px; font-size: 13px; font-weight: 700; cursor: pointer;
+      background: #f2f4f6; color: #191f28;
+    }}
+    .yts-m-btn.pri {{ background: #e8f3ff; color: #3182f6; }}
+    .yts-m-btn:hover {{ filter: brightness(0.95); }}
+    #yts-toast {{
+      position: fixed; bottom: 86px; right: 24px; z-index: 2147483647;
+      background: #191f28; color: #fff; padding: 10px 16px; border-radius: 999px;
+      font-size: 13px; font-weight: 700; display: none;
+      box-shadow: 0 8px 24px rgba(0,0,0,0.28);
+    }}
+  `;
+  document.head.appendChild(style);
+
+  const wrap = document.createElement("div");
+  wrap.id = "yts-fab-wrap";
+  wrap.innerHTML = `
+    <div id="yts-fab-menu">
+      <div id="yts-m-title" class="yts-m-title">현재 유튜브 영상</div>
+      <button id="yts-mp3" class="yts-m-btn pri" type="button">🎵 MP3 (320k) 바로 받기</button>
+      <button id="yts-mp4" class="yts-m-btn" type="button">🎬 MP4 (1080p) 바로 받기</button>
+      <button id="yts-trim" class="yts-m-btn" type="button">✂️ YT Studio에서 구간 자르기</button>
+    </div>
+    <button id="yts-fab-btn" type="button">⬇ YT Studio 받기</button>
+  `;
+  document.body.appendChild(wrap);
+
+  const toast = document.createElement("div");
+  toast.id = "yts-toast";
+  document.body.appendChild(toast);
+
+  let toastTimer = null;
+  function showT(msg) {{
+    toast.textContent = msg;
+    toast.style.display = "block";
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => {{ toast.style.display = "none"; }}, 2600);
+  }}
+
+  function isVideoPage() {{
+    const u = location.href;
+    return u.includes("/watch?") || u.includes("/shorts/") || u.includes("/live/");
+  }}
+
+  function refreshState() {{
+    const onVid = isVideoPage();
+    wrap.style.display = onVid ? "flex" : "none";
+    if (onVid) {{
+      const t = document.title.replace(/ - YouTube$/, "").trim();
+      document.getElementById("yts-m-title").textContent = t || location.href;
+    }} else {{
+      document.getElementById("yts-fab-menu").classList.remove("open");
+    }}
+  }}
+
+  document.getElementById("yts-fab-btn").addEventListener("click", () => {{
+    document.getElementById("yts-fab-menu").classList.toggle("open");
+  }});
+
+  async function quickDl(mode, fmt, qual) {{
+    document.getElementById("yts-fab-menu").classList.remove("open");
+    const title = document.title.replace(/ - YouTube$/, "").trim();
+    showT(fmt.toUpperCase() + " 다운로드를 시작해요...");
+    try {{
+      await fetch(API + "/api/download", {{
+        method: "POST",
+        headers: {{ "Content-Type": "application/json" }},
+        body: JSON.stringify({{
+          url: location.href, title: title || null, mode, format: fmt, quality: qual,
+          embed_thumbnail: true, embed_metadata: true
+        }})
+      }});
+      showT("✓ " + fmt.toUpperCase() + " 다운로드 시작됨! YT Studio에서 확인하세요");
+    }} catch (e) {{
+      showT("다운로드 요청 실패");
+    }}
+  }}
+
+  document.getElementById("yts-mp3").addEventListener("click", () => quickDl("audio", "mp3", "320"));
+  document.getElementById("yts-mp4").addEventListener("click", () => quickDl("video", "mp4", "1080"));
+  document.getElementById("yts-trim").addEventListener("click", async () => {{
+    document.getElementById("yts-fab-menu").classList.remove("open");
+    await fetch(API + "/api/youtube-browser/open-trim", {{
+      method: "POST",
+      headers: {{ "Content-Type": "application/json" }},
+      body: JSON.stringify({{ url: location.href }})
+    }});
+    showT("✂️ YT Studio 구간 자르기로 보냈어요");
+  }});
+
+  setInterval(refreshState, 700);
+  refreshState();
+}})();
+"""
+
+
+@app.post("/api/youtube-browser/open")
+def open_real_youtube_browser() -> Dict[str, Any]:
+    global _yt_window
+    try:
+        import webview
+
+        if _yt_window is not None:
+            try:
+                _yt_window.show()
+                _yt_window.restore()
+                return {"ok": True, "reused": True}
+            except Exception:
+                _yt_window = None
+
+        yt_win = webview.create_window(
+            "YouTube · YT Studio",
+            "https://www.youtube.com",
+            width=1260,
+            height=820,
+            min_size=(820, 560),
+        )
+        _yt_window = yt_win
+
+        def on_loaded() -> None:
+            try:
+                yt_win.evaluate_js(_build_yt_overlay_js(_server_port))
+            except Exception:
+                pass
+
+        def on_closed() -> None:
+            global _yt_window
+            _yt_window = None
+
+        yt_win.events.loaded += on_loaded
+        yt_win.events.closed += on_closed
+        return {"ok": True, "reused": False}
+    except Exception:
+        webbrowser.open("https://www.youtube.com")
+        return {"ok": True, "fallback_browser": True}
+
+
+@app.post("/api/youtube-browser/open-trim")
+def open_trim_in_main(req: OpenTrimRequest) -> Dict[str, Any]:
+    if _main_window is not None:
+        try:
+            safe_url = json.dumps(req.url)
+            _main_window.evaluate_js(f"window.openItemForTrim && window.openItemForTrim({safe_url});")
+            _main_window.restore()
+        except Exception:
+            pass
+    return {"ok": True}
+
+
 def find_free_port(start_port: int = 8785, max_tries: int = 20) -> int:
     for port in range(start_port, start_port + max_tries):
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
@@ -1462,6 +1659,7 @@ if __name__ == "__main__":
     import uvicorn
 
     port = find_free_port(8785)
+    _server_port = port
     url = f"http://127.0.0.1:{port}"
     use_desktop = IS_FROZEN or "--desktop" in sys.argv
 
@@ -1477,7 +1675,7 @@ if __name__ == "__main__":
         try:
             import webview
 
-            webview.create_window(
+            _main_window = webview.create_window(
                 "YT Studio",
                 url,
                 width=1180,

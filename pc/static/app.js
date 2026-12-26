@@ -189,6 +189,8 @@ function openItemForTrim(url) {
   window.scrollTo({ top: 0, behavior: "smooth" });
 }
 
+window.openItemForTrim = openItemForTrim;
+
 /* ==========================================================
    In-App YouTube Search & Watch
    ========================================================== */
@@ -969,6 +971,10 @@ async function init() {
   $("navEditorBtn").addEventListener("click", () => switchView("editor"));
 
   // In-app YouTube Search & Watch
+  $("openRealYtBtn").addEventListener("click", async () => {
+    await fetch("/api/youtube-browser/open", { method: "POST" });
+    showToast("생 유튜브 창을 열었어요! 영상에서 우측 하단 버튼을 눌러 바로 받으세요");
+  });
   $("ytSearchBtn").addEventListener("click", () => runYouTubeSearch());
   $("ytSearchInput").addEventListener("keydown", (e) => {
     if (e.key === "Enter") runYouTubeSearch();

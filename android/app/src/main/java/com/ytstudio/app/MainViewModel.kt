@@ -30,6 +30,7 @@ data class UiState(
     val isSearching: Boolean = false,
     val searchResults: List<SearchResultUi> = emptyList(),
     val activeBrowseVideo: SearchResultUi? = null,
+    val browserCurrentUrl: String = "https://m.youtube.com",
     val isAnalyzing: Boolean = false,
     val errorMessage: String? = null,
     val videoInfo: VideoInfoUi? = null,
@@ -179,6 +180,35 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun selectBrowseVideo(item: SearchResultUi) {
         _ui.update { it.copy(activeBrowseVideo = item) }
+    }
+
+    fun onBrowserUrlChanged(rawUrl: String?, pageTitle: String?) {
+        val url = rawUrl ?: return
+        val ytUrl = YouTubeUrlExtractor.extract(url)
+        val cleanTitle = pageTitle
+            ?.removeSuffix(" - YouTube")
+            ?.trim()
+            ?.takeIf { it.isNotBlank() && it != "YouTube" }
+
+        val videoItem = if (ytUrl != null && (ytUrl.contains("watch?") || ytUrl.contains("/shorts/") || ytUrl.contains("/live/") || ytUrl.contains("youtu.be/"))) {
+            val vidId = Regex("""(?:v=|/shorts/|/live/|youtu\.be/)([A-Za-z0-9_-]{6,})""")
+                .find(ytUrl)?.groupValues?.getOrNull(1) ?: ""
+            SearchResultUi(
+                id = vidId,
+                title = cleanTitle ?: "현재 보고 있는 유튜브 영상",
+                uploader = "YouTube",
+                durationSec = 0,
+                thumbnailUrl = if (vidId.isNotBlank()) "https://i.ytimg.com/vi/$vidId/hqdefault.jpg" else "",
+                url = ytUrl,
+            )
+        } else null
+
+        _ui.update {
+            it.copy(
+                browserCurrentUrl = url,
+                activeBrowseVideo = videoItem,
+            )
+        }
     }
 
     fun openUrlForTrim(url: String) {
